@@ -1,6 +1,6 @@
 import numpy as np
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QApplication, QDialog, QVBoxLayout, QHBoxLayout, QLabel, QCheckBox, QComboBox, QToolButton, QDoubleSpinBox, QLineEdit, QPlainTextEdit, QScrollArea, QTabWidget, QWidget
+from PySide6.QtCore import Qt, Signal, QEvent
+from PySide6.QtWidgets import QApplication, QDialog, QVBoxLayout, QHBoxLayout, QLabel, QCheckBox, QComboBox, QToolButton, QDoubleSpinBox, QPlainTextEdit, QScrollArea, QWidget, QPushButton, QLayout
 import pyqtgraph as pg
 from signal_units import set_voltage_axis
 from unit_acceptance import UnitReview, isi_summary
@@ -83,12 +83,14 @@ class SortDialog(QDialog):
         screen=QApplication.primaryScreen().availableGeometry()
         self.resize(min(1100,screen.width()-40),min(850,screen.height()-60))
         layout=QVBoxLayout(self)
-        self.tabs=QTabWidget();layout.addWidget(self.tabs,1)
+        self.scroll=QScrollArea();self.scroll.setWidgetResizable(True);layout.addWidget(self.scroll,1)
+        page=QWidget();content=QVBoxLayout(page);content.setSizeConstraint(QLayout.SetMinimumSize)
+        self.scroll.setWidget(page)
         sorting_page=QWidget();sorting_layout=QVBoxLayout(sorting_page)
-        self.tabs.addTab(sorting_page,'Sorting')
+        content.addWidget(sorting_page)
         review_page=QWidget();review_layout=QVBoxLayout(review_page)
-        review_scroll=QScrollArea();review_scroll.setWidgetResizable(True);review_scroll.setWidget(review_page)
-        self.tabs.addTab(review_scroll,'Single-unit review · 3 ms ISI')
+        content.addWidget(review_page)
+        review_layout.addWidget(QLabel('Single-unit review · 3 ms ISI'))
         row=QHBoxLayout()
         row.addWidget(QLabel(f'{channel.name} · {span.start:.6g}–{span.end:.6g} s'),1)
         row.addWidget(QLabel('Threshold'))
@@ -122,58 +124,75 @@ class SortDialog(QDialog):
         self.isi_plot.setMinimumHeight(155);self.stability_plot.setMinimumHeight(155)
         review_plots.addWidget(self.isi_plot);review_plots.addLayout(temporal);review_layout.addLayout(review_plots,1)
         self.isi_summary=QLabel('Select a cluster to review.');review_layout.addWidget(self.isi_summary)
-        self.cardiac_status=QLabel('No ECG or pulse channel was loaded. Use an external cardiac reference if available, and document it below.')
+        self.cardiac_status=QLabel('No ECG or pulse channel was loaded. Use an external cardiac reference if available, and describe any concerns in the notes.')
         self.cardiac_status.setWordWrap(True);review_layout.addWidget(self.cardiac_status)
-        checks=QHBoxLayout()
-        self.distinct_waveforms=QCheckBox('One clearly distinguished spike population')
-        self.clear_refractory=QCheckBox('Clear refractory period of at least 3 ms')
-        checks.addWidget(self.distinct_waveforms);checks.addWidget(self.clear_refractory);review_layout.addLayout(checks)
-        cardiac_row=QHBoxLayout();cardiac_row.addWidget(QLabel('Cardiac-cycle shape change'))
-        self.cardiac=QComboBox()
-        for label,value in (('Not assessed','not_assessed'),('No linked change seen','no_change'),('Linked change seen','change_seen')):
-            self.cardiac.addItem(label,value)
-        cardiac_row.addWidget(self.cardiac)
-        self.cardiac_evidence=QLineEdit();self.cardiac_evidence.setPlaceholderText('Evidence reviewed: ECG/pulse trace, clinical record, etc.')
-        self.cardiac_evidence.setToolTip('The amplitude-over-time plot helps locate shape changes, but cannot establish cardiac timing by itself. Document the cardiac reference used.')
-        cardiac_row.addWidget(self.cardiac_evidence,1);review_layout.addLayout(cardiac_row)
-        decision_row=QHBoxLayout();decision_row.addWidget(QLabel('Single-unit decision'))
-        self.decision=QComboBox()
-        for label,value in (('Needs review','needs_review'),('Accepted','accepted'),('Rejected','rejected')):
-            self.decision.addItem(label,value)
-        decision_row.addWidget(self.decision);decision_row.addStretch(1);review_layout.addLayout(decision_row)
+        self.review_decision='needs_review'
+        self.decision_status=QLabel('Single-unit decision: Needs review');review_layout.addWidget(self.decision_status)
+        self.spike_count_warning=QLabel();self.spike_count_warning.setWordWrap(True)
+        self.spike_count_warning.setStyleSheet('color: #9A4D00; font-weight: bold;')
+        self.spike_count_warning.hide();review_layout.addWidget(self.spike_count_warning)
         self.review_notes=QPlainTextEdit();self.review_notes.setPlaceholderText('Review notes, including waveform or cardiac-cycle concerns')
-        self.review_notes.setMaximumHeight(65);review_layout.addWidget(self.review_notes)
-        footer=QHBoxLayout();self.status=QLabel('Sorting…');self.status.setWordWrap(True);footer.addWidget(self.status,1)
+        self.review_notes.setFixedHeight(80);review_layout.addWidget(self.review_notes)
+        self.status=QLabel('Sorting…');self.status.setWordWrap(True);layout.addWidget(self.status)
+        footer=QHBoxLayout()
         self.cluster=QComboBox();self.cluster.setMinimumWidth(230);self.cluster.setSizeAdjustPolicy(QComboBox.AdjustToContents);self.cluster.setEnabled(False);self.cluster.currentIndexChanged.connect(self.update_selection);footer.addWidget(self.cluster)
         self.clear_button=QToolButton(text='Clear')
         self.clear_button.setToolTip('Remove saved sorting for this channel and return to the recording.')
         self.clear_button.clicked.connect(self.clearRequested.emit);footer.addWidget(self.clear_button)
-        self.apply_button=QToolButton(text='Apply');self.apply_button.setEnabled(False)
-        self.apply_button.setToolTip('Save this cluster and show its spike train in the recording.')
-        self.save_review_button=QToolButton(text='Save unit review');self.save_review_button.setEnabled(False)
-        self.save_review_button.setToolTip('Save this decision for the already saved selected cluster.')
-        self.save_review_button.clicked.connect(self.save_review)
-        footer.addWidget(self.save_review_button)
-        self.apply_button.clicked.connect(self.apply_selected);footer.addWidget(self.apply_button);layout.addLayout(footer)
+        self.apply_button=QPushButton('Sort')
+        self.apply_button.setAutoDefault(False)
+        self.apply_button.setToolTip('Calculate spike clusters within the selected span.')
+        self.apply_button.clicked.connect(lambda: self.request_sort(self.filtering.isChecked()))
+        footer.addWidget(self.apply_button)
+        self.accept_button=QPushButton('Accept unit');self.reject_button=QPushButton('Reject unit')
+        self.accept_button.setToolTip('Save the selected cluster, accept it, and return to the recording.')
+        self.reject_button.setToolTip('Save the selected cluster, reject it, and return to the recording.')
+        self.accept_button.clicked.connect(lambda: self.decide('accepted'))
+        self.reject_button.clicked.connect(lambda: self.decide('rejected'))
+        for button in (self.accept_button,self.reject_button):button.setAutoDefault(False);button.setEnabled(False);footer.addWidget(button)
+        layout.addLayout(footer)
+        self.scroll_plots=[plot.viewport() for plot in (self.trace,self.waveforms,self.pca,
+                          self.isi_plot,self.stability_plot,self.cardiac_plot)]
+        for viewport in self.scroll_plots:viewport.installEventFilter(self)
+        self.scroll.setToolTip('Scroll to move through sorting and review. Hold Control while scrolling over a graph to zoom.')
+
+    def eventFilter(self, watched, event):
+        if (event.type()==QEvent.Wheel and watched in getattr(self,'scroll_plots',[])
+                and not event.modifiers()):
+            delta=event.pixelDelta().y() or event.angleDelta().y()/120*60
+            if delta:
+                bar=self.scroll.verticalScrollBar();bar.setValue(bar.value()-round(delta))
+                event.accept();return True
+        return super().eventFilter(watched,event)
 
     def review_data(self):
-        return UnitReview(self.decision.currentData(),self.distinct_waveforms.isChecked(),
-                          self.clear_refractory.isChecked(),self.cardiac.currentData(),
-                          self.cardiac_evidence.text(),self.review_notes.toPlainText())
+        previous=(self.persisted_review if self.cluster.currentData()==self.saved_cluster
+                  else None) or UnitReview()
+        return UnitReview(self.review_decision,previous.distinct_waveforms,
+                          previous.clear_refractory,previous.cardiac,
+                          previous.cardiac_evidence,self.review_notes.toPlainText())
 
     def set_review(self,review=None,remember=True):
         if remember:self.persisted_review=review
         review=review or UnitReview()
-        self.decision.setCurrentIndex(self.decision.findData(review.decision))
-        self.distinct_waveforms.setChecked(review.distinct_waveforms)
-        self.clear_refractory.setChecked(review.clear_refractory)
-        self.cardiac.setCurrentIndex(self.cardiac.findData(review.cardiac))
-        self.cardiac_evidence.setText(review.cardiac_evidence)
+        self.review_decision=review.decision
+        self.decision_status.setText('Single-unit decision: '+review.decision.replace('_',' ').capitalize())
         self.review_notes.setPlainText(review.notes)
 
-    def save_review(self):
-        if self.result is not None and self.cluster.currentData()==self.saved_cluster:
+    def decide(self, decision):
+        if self.result is None or self.cluster.currentIndex()<0:return
+        self.review_decision=decision
+        if self.cluster.currentData()==self.saved_cluster:
             self.reviewRequested.emit(self.review_data())
+        else:
+            self.applyRequested.emit(self.result,int(self.cluster.currentData()),self.review_data())
+
+    def enable_decisions(self, enabled):
+        for button in (self.accept_button,self.reject_button):button.setEnabled(enabled)
+
+    def clear_review_plots(self):
+        self.isi_plot.clear();self.stability_plot.clear()
+        self.isi_summary.setText('Select a cluster to review.')
 
     def set_cardiac_trace(self,name,pieces):
         self.cardiac_plot.clear()
@@ -182,15 +201,15 @@ class SortDialog(QDialog):
         self.cardiac_plot.setVisible(bool(pieces))
         if pieces:
             self.cardiac_plot.setLabel('left',name)
-            self.cardiac_status.setText(f'{name} is aligned with spike amplitude over recorded time. Inspect for repeated cardiac-linked changes in spike shape; document the evidence used.')
+            self.cardiac_status.setText(f'{name} is aligned with spike amplitude over recorded time. Inspect for repeated cardiac-linked changes in spike shape and describe any concerns in the notes.')
         else:
-            self.cardiac_status.setText('No usable ECG or pulse trace was loaded. Use an external cardiac reference if available, and document it below.')
+            self.cardiac_status.setText('No usable ECG or pulse trace was loaded. Use an external cardiac reference if available, and describe any concerns in the notes.')
 
     def request_sort(self, filtering=False):
         self.unsorted=False
         self.result=None;self.error='';self.saved_cluster=None;self.persisted_review=None;self.apply_button.setEnabled(False);self.cluster.setEnabled(False)
-        self.save_review_button.setEnabled(False);self.set_review()
-        self.apply_button.setText('Apply');self.apply_button.setToolTip('Save this cluster and show its spike train in the recording.')
+        self.enable_decisions(False);self.set_review();self.clear_review_plots()
+        self.spike_count_warning.hide()
         self.clear_button.setEnabled(True)
         self.status.setText('Sorting…');self.overlay.clear()
         self.trace.clear();self.waveforms.clear();self.pca.clear()
@@ -198,7 +217,8 @@ class SortDialog(QDialog):
 
     def set_unsorted(self, pieces):
         self.unsorted=True;self.result=None;self.error='';self.saved_cluster=None;self.persisted_review=None;self.overlay.clear()
-        self.save_review_button.setEnabled(False);self.set_review()
+        self.enable_decisions(False);self.set_review();self.clear_review_plots()
+        self.spike_count_warning.hide()
         self.trace.clear();self.waveforms.clear();self.pca.clear()
         for piece in pieces:self.trace.plot(piece['x'],piece['y'],pen=pg.mkPen('#555B64',width=1))
         self.trace.setXRange(self.span.start,self.span.end,padding=0);self.trace.enableAutoRange(axis='y')
@@ -208,29 +228,36 @@ class SortDialog(QDialog):
         self.apply_button.setToolTip('Sort this channel within the selected span.')
 
     def failed(self, message):
-        self.result=None;self.error=message;self.status.setText(message);self.apply_button.setEnabled(False);self.cluster.setEnabled(False)
+        self.result=None;self.error=message;self.status.setText(message);self.apply_button.setEnabled(True);self.cluster.setEnabled(False);self.enable_decisions(False)
+        self.spike_count_warning.hide();self.clear_review_plots()
 
     def set_result(self, result, saved=False):
         self.unsorted=False;self.result=result;self.overlay.clear();self.trace.clear()
+        self.spike_count_warning.hide();self.enable_decisions(False);self.clear_review_plots()
         self.saved_cluster=result.selected if saved else None;self.persisted_review=None
         self.threshold.blockSignals(True);self.threshold.setValue(float(result.parameters.get('threshold_sd',2.)));self.threshold.blockSignals(False)
-        self.apply_button.setText('Apply');self.clear_button.setEnabled(True)
+        self.apply_button.setEnabled(True);self.clear_button.setEnabled(True)
         for piece in result.preview:self.trace.plot(piece['x'],piece['y'],pen=pg.mkPen('#555B64',width=1))
         self.trace.setXRange(self.span.start,self.span.end,padding=0);self.trace.enableAutoRange(axis='y')
         self.cluster.blockSignals(True);self.cluster.clear()
         for label in np.unique(result.labels):
             self.cluster.addItem(f'Cluster {int(label)+1} · {int(np.sum(result.labels==label))} spikes',int(label))
         self.cluster.setCurrentIndex(self.cluster.findData(result.selected));self.cluster.blockSignals(False)
-        self.cluster.setEnabled(bool(len(result.times)));self.apply_button.setEnabled(bool(len(result.times)))
+        self.cluster.setEnabled(bool(len(result.times)));self.enable_decisions(bool(len(result.times)))
         if not len(result.times):self.status.setText('No spikes detected within this span.');return
         self.update_selection()
 
     def update_selection(self):
         if self.result is None or self.cluster.currentIndex()<0:return
         result=self.result;selected=self.cluster.currentData();mask=result.labels==selected
-        self.save_review_button.setEnabled(self.saved_cluster==selected)
+        self.enable_decisions(True)
         self.set_review(self.persisted_review if selected==self.saved_cluster else UnitReview(),remember=False)
-        self.status.setText(f'{len(result.times):,} detected · {int(mask.sum()):,} in selected cluster. Open Single-unit review for the 3 ms ISI check.')
+        selected_count=int(mask.sum())
+        warning=(f'Warning: this cluster has {selected_count:,} spikes, fewer than 1,000. '
+                 'You can still accept this unit and use the whole recording or crop to a smaller number of spikes.') if selected_count<1000 else ''
+        self.spike_count_warning.setText(warning);self.spike_count_warning.setVisible(bool(warning))
+        self.status.setText(f'{len(result.times):,} detected · {selected_count:,} in selected cluster. '
+                            + (warning if warning else 'Scroll down for the 3 ms ISI check.'))
         self.overlay.show(result.preview,result.times[mask],result.fs,self.span)
         self.waveforms.clear();self.pca.clear()
         time=(np.arange(result.waveforms.shape[1])-max(1,round(.0005*result.fs)))/result.fs*1000

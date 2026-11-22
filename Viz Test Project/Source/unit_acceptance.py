@@ -33,15 +33,6 @@ class UnitReview:
 def validate_review(review, selected_spikes):
     if review.decision not in ('needs_review', 'accepted', 'rejected'):
         raise ValueError('Choose a valid review decision.')
-    if review.cardiac not in ('not_assessed', 'no_change', 'change_seen'):
-        raise ValueError('Choose a valid cardiac-cycle assessment.')
-    if review.decision == 'accepted':
-        if selected_spikes < 1000:
-            raise ValueError('The selected cluster has fewer than 1,000 spikes.')
-        if not review.distinct_waveforms or not review.clear_refractory:
-            raise ValueError('Confirm waveform separation and a clear 3 ms refractory period.')
-        if review.cardiac != 'no_change' or not review.cardiac_evidence.strip():
-            raise ValueError('Document how cardiac-linked shape changes were assessed before accepting.')
 
 
 class UnitAcceptanceStore:

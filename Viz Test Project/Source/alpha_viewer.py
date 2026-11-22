@@ -7,8 +7,8 @@ import sqlite3
 import sys
 import time
 APP_STARTED = time.perf_counter()
-VERSION = '3.5.3'
-BUILD = '71'
+VERSION = '3.5.5'
+BUILD = '73'
 import numpy as np
 from PySide6.QtCore import Qt, QObject, Signal, QRunnable, QThreadPool, QTimer, QEvent
 from PySide6.QtGui import QColor, QBrush, QIcon, QPixmap, QPainter
@@ -1012,7 +1012,7 @@ class Viewer(QMainWindow):
             except (OSError,sqlite3.Error,ValueError,TypeError) as error:
                 QMessageBox.warning(dialog,'Unit review not saved',str(error));return
             dialog.set_review(review)
-            dialog.status.setText('Single-unit review saved for this cluster.')
+            self.refresh_sort_progress();dialog.accept()
         def clear():
             if self.sort_dialog is not dialog or self.view is not view:return
             try:SpikeSortStore(self.flags).clear(view,channel)
@@ -1029,7 +1029,7 @@ class Viewer(QMainWindow):
         if saved is None:dialog.set_unsorted(pieces)
         else:
             dialog.filtering.blockSignals(True);dialog.filtering.setChecked(bool(saved.parameters.get('filtering',False)));dialog.filtering.blockSignals(False)
-            dialog.set_result(saved,saved=True);dialog.set_review(saved_review);dialog.tabs.setCurrentIndex(1)
+            dialog.set_result(saved,saved=True);dialog.set_review(saved_review)
         dialog.show()
         cardiac_channels=[candidate for candidate in self.available_channels or view.channels
                           if any(label in candidate.name.lower() for label in ('ecg','ekg','pulse','cardiac'))]
@@ -1144,6 +1144,7 @@ def main():
                             if dialog.sorted and dialog.emg_channel.count() and dialog.ecog.count():break
                         else:w.error='No recording with a valid sort, ECoG and EMG for crop verification'
                         if not w.error:
+                            dialog.crop_mode.setCurrentIndex(1);dialog.spike_count.setValue(1000)
                             dialog.crop_button.click()
                             dialog.ecog.item(0).setCheckState(Qt.Checked)
                             smoke_crop_stage=1;return
@@ -1331,7 +1332,7 @@ def main():
                     elif dialog.result is None:return
                     elif not len(dialog.result.times):w.error='No spikes detected in the smoke-test recording'
                     else:
-                        dialog.apply_button.click();smoke_sort_applied=True
+                        dialog.apply_selected();smoke_sort_applied=True
                         if not w.spike_results:w.error='Smoke sorting did not save a result'
                         else:return
             if (args.smoke_features or args.smoke_feature_plot) and not w.error:

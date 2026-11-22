@@ -7,7 +7,7 @@ import sqlite3
 import pyqtgraph as pg
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout,
-    QLabel, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QSplitter, QVBoxLayout, QWidget)
+    QLabel, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QSpinBox, QSplitter, QVBoxLayout, QWidget)
 
 import alpha_reader as reader
 from crop_data import CropStore, use_selected_cluster
@@ -34,7 +34,14 @@ class CropDialog(QDialog):
         right=QWidget();rl=QVBoxLayout(right);split.addWidget(right);split.setSizes([290,890])
         crop_row=QHBoxLayout();crop_row.addWidget(QLabel('Spike channel'))
         self.spike_channel=QComboBox();crop_row.addWidget(self.spike_channel,1)
-        self.crop_button=QPushButton('Crop to first 1,000 spikes in selected cluster');crop_row.addWidget(self.crop_button)
+        rl.addLayout(crop_row)
+        crop_row=QHBoxLayout();crop_row.addWidget(QLabel('Crop To'))
+        self.crop_mode=QComboBox();self.crop_mode.addItem('Whole recording','whole_recording')
+        self.crop_mode.addItem('First N spikes in selected cluster','first_n_spikes');crop_row.addWidget(self.crop_mode)
+        self.spike_count=QSpinBox();self.spike_count.setRange(2,1000000000);self.spike_count.setValue(1000)
+        self.spike_count.setSuffix(' spikes');self.spike_count.setEnabled(False);crop_row.addWidget(self.spike_count)
+        self.crop_mode.currentIndexChanged.connect(lambda: self.spike_count.setEnabled(self.crop_mode.currentData()=='first_n_spikes'))
+        self.crop_button=QPushButton('Apply range');crop_row.addWidget(self.crop_button)
         rl.addLayout(crop_row)
         self.crop_status=QLabel();self.crop_status.setWordWrap(True);rl.addWidget(self.crop_status)
         rl.addWidget(QLabel('Good ECoG channels for this patient (shared across recordings)'))
@@ -103,7 +110,8 @@ class CropDialog(QDialog):
         selected=self.spike_channel.findData(self.review.spike_channel)
         if selected>=0:self.spike_channel.setCurrentIndex(selected)
         self.spike_channel.blockSignals(False)
-        self.crop_button.setEnabled(self.spike_channel.currentData() in self.sorted)
+        self.crop_mode.setCurrentIndex(0 if self.review.crop_basis=='whole_recording' else 1)
+        self.spike_count.setValue(self.review.requested_spikes or 1000)
         self.update_crop_status()
         self.ecog.blockSignals(True);self.ecog.clear()
         for channel in self.channels:
@@ -133,33 +141,45 @@ class CropDialog(QDialog):
         if key==self.review.spike_channel:return
         self.review.spike_channel=key;self.review.crop=None;self.review.detected_spikes=0
         self.review.selected_cluster=None;self.review.selected_cluster_spikes=None
-        self.review.crop_basis='selected_cluster'
+        self.review.crop_basis='whole_recording';self.review.requested_spikes=None
+        self.crop_mode.setCurrentIndex(0)
         self.review.sort_updated_at=None
         self.save();self.update_crop_status()
 
     def update_crop_status(self):
         if self.view is None:return
         key=self.spike_channel.currentData()
-        self.crop_button.setEnabled(key in self.sorted)
-        if not self.sorted:self.crop_status.setText('No compatible saved spike sort for this recording. Sort spikes first (or repeat an older sort if the source file changed), then reopen Crop Data.');return
-        if key not in self.sorted:self.crop_status.setText('This labeled spike channel needs a compatible saved sort before cropping.');return
+        self.crop_button.setEnabled(True)
         channel=self.sorted[key][0] if key in self.sorted else None
         review=UnitAcceptanceStore(self.flags).load(self.view,channel) if channel is not None else None
         decision=review.decision.replace('_',' ') if review is not None else 'needs review'
-        if self.review.crop and self.store.effective_crop(self.view,self.review):
-            self.crop_status.setText(f'First 1,000 spikes in selected cluster {self.review.selected_cluster+1}: {self.review.crop.start:.6f}–{self.review.crop.end:.6f} s. Recording views are restricted to this interval. Single-unit review: {decision}.')
-        elif self.review.crop_basis!='selected_cluster':
-            self.crop_status.setText(f'This earlier crop used all detected spikes and could not be updated automatically. Choose the saved spike channel and crop again. Single-unit review: {decision}.')
-        elif self.review.selected_cluster_spikes is not None and self.review.selected_cluster_spikes<1000:
-            self.crop_status.setText(f'Cluster {self.review.selected_cluster+1}: {self.review.selected_cluster_spikes:,} spikes. Fewer than 1,000; this recording remains uncropped. Single-unit review: {decision}.')
-        else:self.crop_status.setText(f'Choose a saved spike channel, then calculate its first 1,000 spikes in the selected cluster. Single-unit review: {decision}.')
+        if self.review.crop_basis=='whole_recording':
+            text=f'Whole recording: 0–{self.view.duration:.6f} s.'
+        elif self.review.crop and self.store.effective_crop(self.view,self.review):
+            text=f'First {self.review.requested_spikes:,} spikes in selected cluster {self.review.selected_cluster+1}: {self.review.crop.start:.6f}–{self.review.crop.end:.6f} s.'
+        elif self.review.selected_cluster_spikes is not None and self.review.selected_cluster_spikes<(self.review.requested_spikes or 1000):
+            text=f'Warning: only {self.review.selected_cluster_spikes:,} spikes available; {self.review.requested_spikes:,} requested. No crop applied. Choose a smaller count or Whole recording.'
+        else:
+            text='The saved crop is no longer current. Choose a compatible saved sort and apply the range again, or choose Whole recording.'
+        self.crop_status.setText(text+f' Single-unit review: {decision}.')
 
     def compute_crop(self):
         key=self.spike_channel.currentData()
-        if key not in self.sorted:return
-        channel,saved=self.sorted[key]
+        if self.crop_mode.currentData()=='first_n_spikes' and key not in self.sorted:
+            self.message.setText('A compatible saved spike sort is needed to crop to the first N spikes.');return
         self.review.spike_channel=key
-        use_selected_cluster(self.review,saved,self.store.sort_revision(self.view,channel))
+        if self.crop_mode.currentData()=='whole_recording':
+            self.review.crop=None;self.review.crop_basis='whole_recording';self.review.requested_spikes=None
+            self.review.detected_spikes=0;self.review.selected_cluster=None
+            self.review.selected_cluster_spikes=None;self.review.sort_updated_at=None
+            if key in self.sorted:
+                channel,saved=self.sorted[key]
+                self.review.detected_spikes=len(saved.times);self.review.selected_cluster=saved.selected
+                self.review.selected_cluster_spikes=len(saved.spike_times)
+                self.review.sort_updated_at=self.store.sort_revision(self.view,channel)
+        else:
+            channel,saved=self.sorted[key]
+            use_selected_cluster(self.review,saved,self.store.sort_revision(self.view,channel),self.spike_count.value())
         if self.save():
             self.update_crop_status()
             self.zoom_emg_to_crop()
