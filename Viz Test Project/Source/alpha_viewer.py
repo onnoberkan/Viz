@@ -7,8 +7,8 @@ import sqlite3
 import sys
 import time
 APP_STARTED = time.perf_counter()
-VERSION = '3.5.5'
-BUILD = '73'
+VERSION = '3.5.8'
+BUILD = '76'
 import numpy as np
 from PySide6.QtCore import Qt, QObject, Signal, QRunnable, QThreadPool, QTimer, QEvent
 from PySide6.QtGui import QColor, QBrush, QIcon, QPixmap, QPainter
@@ -172,7 +172,7 @@ class Viewer(QMainWindow):
         self.sort_button=QToolButton(text='Sort spikes');self.sort_button.hide();self.sort_button.clicked.connect(self.open_spike_sorting);subheader.addWidget(self.sort_button)
         self.feature_button=QToolButton(text='Calculate features');self.feature_button.hide();self.feature_button.setEnabled(False)
         self.feature_button.clicked.connect(self.open_features);subheader.addWidget(self.feature_button)
-        self.span_editor=SpanEditor(self);self.span_editor.changed.connect(self.refresh_spike_sorts);self.span_editor.changed.connect(self.refresh_sort_progress);subheader.addWidget(self.span_editor)
+        self.span_editor=SpanEditor(self);self.span_editor.changed.connect(self.refresh_spike_sorts);self.span_editor.changed.connect(self.refresh_sort_progress);self.span_editor.changed.connect(self.span_range_changed);subheader.addWidget(self.span_editor)
         self.spectra_button=QToolButton(text='Spectra');self.spectra_button.setToolTip('Power spectra of this recording\'s inputs over the entire recording, colored by channel quality.')
         self.spectra_button.clicked.connect(self.open_spectra);self.spectra_button.hide();subheader.addWidget(self.spectra_button)
         self.crop_button=QToolButton(text='Crop Data');self.crop_button.clicked.connect(self.open_crop_data)
@@ -633,11 +633,18 @@ class Viewer(QMainWindow):
             if self.crop_dialog is dialog:self.crop_dialog=None
             dialog.deleteLater()
         dialog.finished.connect(finished);dialog.show()
+    def span_range_changed(self):
+        self.apply_crop_view()
+        if (self.view is not None and self.crop_dialog is not None and self.crop_dialog.view is not None
+                and self.flags.identity(self.crop_dialog.view)[0]==self.flags.identity(self.view)[0]):
+            self.crop_dialog.select_recording(self.crop_dialog.recordings.currentRow())
+
     def apply_crop_view(self,force=False):
         if self.view is None:return
         try:span=CropStore(self.flags).effective_crop(self.view)
         except (OSError,sqlite3.Error,ValueError,TypeError) as error:
             QMessageBox.warning(self,'Cannot load crop',str(error));return
+        if self.span_editor.view is self.view and not self.span_editor.locked:span=None
         if span==self.crop_span:
             if force:self.reset_view()
             return
@@ -1141,32 +1148,36 @@ def main():
                     else:
                         for index in range(dialog.recordings.count()):
                             dialog.recordings.setCurrentRow(index)
-                            if dialog.sorted and dialog.emg_channel.count() and dialog.ecog.count():break
+                            eligible=next((key for key,(_,saved) in dialog.sorted.items() if len(saved.spike_times)>=1000),None)
+                            if eligible is not None and dialog.emg_panels and dialog.ecog.count():
+                                dialog.spike_channel.setCurrentIndex(dialog.spike_channel.findData(eligible));break
                         else:w.error='No recording with a valid sort, ECoG and EMG for crop verification'
                         if not w.error:
-                            dialog.crop_mode.setCurrentIndex(1);dialog.spike_count.setValue(1000)
+                            dialog.crop_mode.setCurrentIndex(dialog.crop_mode.findData('first_n_spikes'));dialog.spike_count.setValue(1000)
                             dialog.crop_button.click()
                             dialog.ecog.item(0).setCheckState(Qt.Checked)
                             smoke_crop_stage=1;return
                 if smoke_crop_stage==1 and not w.error:
                     dialog=w.crop_dialog
-                    if not dialog.emg_plot.listDataItems():return
+                    emg=next(iter(dialog.emg_panels.values()))
+                    if not emg.curves:return
                     span=dialog.review.crop
                     if span is None:w.error='Sample sort has fewer than 1,000 detected spikes'
                     else:
                         start=span.start+(span.end-span.start)*.5
                         end=span.end+(dialog.view.duration-span.end)*.5
-                        dialog.make_region(start,end);dialog.save_regions()
-                        dialog.emg_plot.setXRange(0,dialog.view.duration,padding=0)
+                        emg.make_region(start,end);emg.save_regions()
+                        emg.plot.setXRange(span.start,span.end,padding=0)
                         dialog.crop_button.click()
-                        emg_zoomed=bool(np.allclose(dialog.emg_plot.getViewBox().viewRange()[0],
+                        emg_zoomed=bool(np.allclose(emg.plot.getViewBox().viewRange()[0],
                             [span.start,span.end],rtol=0,atol=1e-6))
                         selected_sort=dialog.sorted[dialog.spike_channel.currentData()][1]
                         selected_times=selected_sort.spike_times
                         selected_crop=bool(len(selected_times)>=1000 and
                             np.allclose([span.start,span.end],
                                 [selected_times[0],selected_times[999]],rtol=0,atol=1e-9))
-                        document=CropStore(w.flags).export_document(w.catalog,w.source_cache)
+                        document=CropStore(w.flags).export_document(w.catalog,w.source_cache,
+                            range_overrides={w.flags.identity(dialog.view)[0]})
                         mpx_entries=[entry for entry in document['recordings']
                                      if entry['recording_path'].lower().endswith('.mpx')]
                         spk_exported=bool(mpx_entries and any(entry['spike_channels'] for entry in mpx_entries)
@@ -1210,17 +1221,17 @@ def main():
                     smoke_crop_report['good_ecog_shared_in_ui']=propagated
                     if not shown or not propagated:w.error=f'Main recording crop verification failed: {smoke_crop_report}'
                     if not w.error:
-                        marked_key=dialog.emg_channel.currentData()
+                        marked_key=next(iter(dialog.emg_panels))
                         expected=list(dialog.review.tremors.get(marked_key,[]))
                         dialog.close();app.processEvents()
                         w.open_crop_data();reopened=w.crop_dialog
                         if reopened is not None:
                             reopened.recordings.setCurrentRow(dialog_index)
-                        restored=bool(reopened and expected and
-                            reopened.emg_channel.currentData()==marked_key and
-                            len(reopened.regions)==len(expected) and
+                        restored_panel=reopened.emg_panels.get(marked_key) if reopened else None
+                        restored=bool(restored_panel and expected and
+                            len(restored_panel.regions)==len(expected) and
                             all(np.allclose(region.getRegion(),interval,rtol=0,atol=1e-6)
-                                for region,interval in zip(reopened.regions,expected)))
+                                for region,interval in zip(restored_panel.regions,expected)))
                         smoke_crop_report['tremors_restored_after_reopen']=restored
                         if not restored:w.error=f'Saved tremor regions were not restored: {smoke_crop_report}'
                     smoke_crop_stage=3

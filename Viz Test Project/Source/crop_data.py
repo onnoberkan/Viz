@@ -55,7 +55,7 @@ class CropReview:
     detected_spikes: int = 0
     selected_cluster: int | None = None
     selected_cluster_spikes: int | None = None
-    crop_basis: str = 'whole_recording'
+    crop_basis: str = 'span'
     sort_updated_at: str | None = None
     tremors: dict = field(default_factory=dict)
     good_ecog: list = field(default_factory=list)
@@ -137,7 +137,7 @@ class CropStore:
         if span is not None:span.validate(view.duration)
         review=CropReview(channel,span,int(count),selected,selected_count,basis,revision,
                           json.loads(tremors),json.loads(good),
-                          requested if requested is not None else (1000 if basis!='whole_recording' else None))
+                          requested if requested is not None else (1000 if basis not in ('whole_recording','span') else None))
         if basis=='all_detected' and channel:
             try:
                 spike_channel=next((candidate for candidate in reader.channel_options(view)
@@ -153,9 +153,9 @@ class CropStore:
         return review
 
     def save(self, view, patient, review):
-        if review.crop_basis=='whole_recording':
+        if review.crop_basis in ('whole_recording','span'):
             if review.crop is not None or review.requested_spikes is not None:
-                raise ValueError('Whole recording must not specify a spike crop.')
+                raise ValueError('Whole recording and Span must not specify a spike crop.')
         elif review.crop_basis=='selected_cluster':
             if not isinstance(review.requested_spikes,int) or review.requested_spikes<2:
                 raise ValueError('Choose at least 2 spikes for a crop.')
@@ -194,6 +194,7 @@ class CropStore:
 
     def effective_crop(self, view, review=None):
         review = review or self.load(view)
+        if review.crop_basis=='span':return SpanStore(self.flags).load(view)
         if (review.crop is None or review.spike_channel is None or
                 review.crop_basis!='selected_cluster' or review.selected_cluster is None):return None
         if is_plx(view) and role_for_key(json.loads(review.spike_channel),
@@ -204,7 +205,9 @@ class CropStore:
             (self.flags.identity(view)[0],review.spike_channel)).fetchone()
         return review.crop if row and row==(review.sort_updated_at,review.selected_cluster) else None
 
-    def export_document(self, catalog, source_cache=None):
+    def export_document(self, catalog, source_cache=None, *, range_overrides=()):
+        """Use Span unless a caller explicitly opts a recording into its saved range."""
+        range_overrides=frozenset(range_overrides)
         connection=self.flags.connect()
         self.ensure(connection)
         labels_by_patient=ChannelRoleStore(self.flags).all_labels()
@@ -238,6 +241,11 @@ class CropStore:
                 patient_key=self.flags.patient_scope(json.loads(sources))
                 saved_labels=labels_by_patient.get(patient_key,{}) if path.suffix.lower()=='.plx' else {}
                 row=rows.get(key)
+                if row and key not in range_overrides:
+                    # Old crop choices must not change the default export range. Keep
+                    # channel metadata and all original tremor intervals untouched.
+                    channel,_,_,count,selected,selected_count,_,revision,tremors,good,_=row
+                    row=(channel,None,None,count,selected,selected_count,'span',revision,tremors,good,None)
                 if row and row[6]=='all_detected' and row[0]:
                     try:
                         views,_=reader.recordings([path],source_cache)
@@ -247,13 +255,13 @@ class CropStore:
                     except (OSError,ValueError,KeyError,TypeError,struct.error):
                         pass
                 entry={'patient':patient,'recording_path':str(path.resolve()),
-                       'recording_id':key,'status':'whole_recording','spike_channel':None,
+                       'recording_id':key,'status':'span_ready','spike_channel':None,
                        'spike_channels':[],
                        'channel_labels':[],
                        'detected_spikes':None,'selected_cluster':None,
-                       'selected_cluster_spikes':None,'crop_basis':'whole_recording',
+                       'selected_cluster_spikes':None,'crop_basis':'span',
                        'first_1000_spikes_seconds':None,
-                       'crop':{'mode':'whole_recording','requested_spikes':None,'interval_seconds':None},
+                       'crop':{'mode':'span','requested_spikes':None,'interval_seconds':None},
                        'single_unit_review':None,'single_unit_analysis_ready':False,
                        'emg_tremor_segments':[],'good_ecog_channels':[]}
                 if path.suffix.lower()=='.plx':
@@ -268,7 +276,7 @@ class CropStore:
                         entry['spike_channel']=entry['spike_channels'][0]['channel_key']
                 if row:
                     channel,start,end,count,selected,selected_count,basis,revision,tremors,good,requested=row
-                    requested=requested if requested is not None else (1000 if basis!='whole_recording' else None)
+                    requested=requested if requested is not None else (1000 if basis not in ('whole_recording','span') else None)
                     relabeled=(path.suffix.lower()=='.plx' and channel is not None and
                         role_for_key(json.loads(channel),saved_labels)!='Spike')
                     valid=(basis=='selected_cluster' and selected_count is not None and
@@ -280,9 +288,9 @@ class CropStore:
                     entry['selected_cluster']=selected+1 if selected is not None else None
                     entry['selected_cluster_spikes']=selected_count
                     entry['crop_basis']=basis
-                    entry['crop']={'mode':'first_n_spikes' if basis!='whole_recording' else 'whole_recording',
+                    entry['crop']={'mode':basis if basis in ('whole_recording','span') else 'first_n_spikes',
                                    'requested_spikes':requested,'interval_seconds':None}
-                    entry['status']=('whole_recording' if basis=='whole_recording' else 'crop_ready' if valid else
+                    entry['status']=('span_ready' if basis=='span' else 'whole_recording' if basis=='whole_recording' else 'crop_ready' if valid else
                                      'legacy_crop' if start is not None and basis!='selected_cluster' else
                                      'stale_channel_label' if relabeled and start is not None else
                                      'stale_sort' if start is not None else
@@ -302,6 +310,12 @@ class CropStore:
                     view=views[0] if views else None
                     if view is not None:
                         whole=entry['crop']['mode']=='whole_recording'
+                        use_span=entry['crop']['mode']=='span'
+                        if use_span:
+                            selected_span=SpanStore(self.flags).load(view)
+                            if selected_span is not None:
+                                entry['crop']['interval_seconds']={'start':selected_span.start,'end':selected_span.end}
+                            else:entry['status']='span_unavailable'
                         if whole:
                             entry['crop']['interval_seconds']={'start':0.,'end':view.duration}
                         channels=reader.channel_options(view,source_cache)
@@ -315,20 +329,21 @@ class CropStore:
                                if channel is not None else None)
                         unit=unit_reviews.get((key,channel_identity(channel))) if channel is not None else None
                         current=bool(saved is not None and unit and sorted_revisions.get((key,channel_identity(channel)))==unit[:2])
-                        if whole and saved is not None:
+                        if (whole or use_span) and saved is not None:
                             entry['detected_spikes']=len(saved.times)
                             entry['selected_cluster']=saved.selected+1
                             entry['selected_cluster_spikes']=len(saved.spike_times)
-                            entry['crop_basis']='whole_recording'
+                            entry['crop_basis']=entry['crop']['mode']
                         if current:
                             _,_,decision,distinct,refractory,cardiac,evidence,notes,reviewed_at=unit
                             entry['single_unit_review']={'decision':decision,'distinct_waveforms':distinct,
                                 'clear_3_ms_refractory':refractory,'cardiac_assessment':cardiac,
                                 'cardiac_evidence':evidence,'notes':notes,'reviewed_at':reviewed_at}
                         entry['single_unit_analysis_ready']=bool(current and unit[2]=='accepted' and
-                            entry['status'] in ('whole_recording','crop_ready'))
+                            entry['status'] in ('whole_recording','span_ready','crop_ready'))
                 except (OSError,ValueError,KeyError,TypeError,struct.error) as error:
                     entry['recording_range_error']=str(error)
+                    if entry['crop']['mode']=='span':entry['status']='span_unavailable'
                     entry['single_unit_analysis_ready']=False
                 if path.suffix.lower() in ('.mpx','.plx') or good_selectors:
                     try:
@@ -368,5 +383,14 @@ class CropStore:
                                     definition['fs'],definition['amp'],definition['gain'])) in good_selectors]
                     except (OSError,ValueError,KeyError,TypeError,struct.error) as error:
                         entry['channel_index_error']=str(error)
+                if entry['crop']['mode']=='span' and entry['crop']['interval_seconds'] is None:
+                    entry['status']='span_unavailable'
+                    entry['single_unit_analysis_ready']=False
+                if entry['crop']['mode']=='span' and row:
+                    interval=entry['crop']['interval_seconds']
+                    selected_span=RecordingSpan(interval['start'],interval['end']) if interval else None
+                    for segment in entry['emg_tremor_segments']:
+                        segment['intervals_seconds']=(clipped_intervals(segment['intervals_seconds'],selected_span)
+                                                      if selected_span else [])
                 recordings.append(entry)
-        return {'format':'viz-test-good-channels-v2','recordings':recordings}
+        return {'format':'viz-test-good-channels-v3','recordings':recordings}

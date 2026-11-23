@@ -2,7 +2,7 @@
 
 `Viz Test.app` is built from the copied Python files in `Source/`. It has a separate bundle identifier, window title, annotation database, and cache from `00 Viz.app`.
 
-Version 3.5.5 combines sorting and single-unit review in one scrollable window with Accept unit and Reject unit buttons. Version 3.5.4 added whole-recording ranges by default, optional first-N-spike crops, v2 JSON range metadata, and single-unit decisions without required checkboxes.
+Version 3.5.8 also defaults every exported recording to Span, including recordings that have not been reopened. Version 3.5.7 opens every recording in Crop Data at Span, including recordings with older saved crop choices, while retaining all tremor segment times. Version 3.5.6 adds Span as the default range and a scrollable panel for every EMG channel, with separate tremor controls and lists. Version 3.5.5 combines sorting and single-unit review in one scrollable window with Accept unit and Reject unit buttons. Version 3.5.4 added whole-recording ranges by default, optional first-N-spike crops, v2 JSON range metadata, and single-unit decisions without required checkboxes.
 
 ## Open it
 
@@ -26,21 +26,23 @@ Each neuron recording has a **Neuron notes** text box below its traces. Click **
 
 Open a participant and click **Crop Data**. The pop-up lists all of that participant's recordings, including formats hidden by the main-window filters. For each recording:
 
-1. **Crop To** starts at **Whole recording**. This uses the full recording duration. To limit it, choose a channel with a compatible saved spike sort, select **First N spikes in selected cluster**, enter the count (at least 2), and click **Apply range**. Viz Test uses the cluster selected when saving the sort, from its first spike to its Nth spike. The main traces, enlarged views, and EMG preview follow the saved range. Spectra uses the whole recording. If fewer than N spikes are available, a warning appears and no crop is applied; choose a smaller N or **Whole recording**. Select **Whole recording** and click **Apply range** to remove a crop. Existing saved crops retain their previous intervals and load as first-1,000-spike crops. ECoG choices and EMG tremor annotations are retained when changing the range.
+1. **Crop To** starts at **Span**, the saved segment selected for spike sorting. If no segment has been set, it covers the full recording. EMG plots automatically display this interval. Choose **Whole recording** to inspect all data, or **First N spikes in selected cluster** to limit it to the first N spikes of a compatible saved sort (at least 2). Click **Apply range** after changing the mode or count. The main traces, enlarged views, and all EMG plots follow the range; Spectra uses the whole recording. If fewer than N spikes are available, a warning appears and no spike crop is applied. Choose a smaller count or another mode. Every time a recording is opened or selected in Crop Data, its range resets to Span, including older saved Whole recording and first-N-spike choices. You can apply either alternative while reviewing the recording; switching recordings or reopening Crop Data starts at Span again. Changing the range preserves ECoG choices and original tremor times. Span mode follows subsequent saved span edits; unlocking the span in the main window temporarily shows the full trace so the span can be resized.
 2. Check each good ECoG channel. These choices apply to the whole patient and appear on every recording of that patient; the export lists the matching channels for each recording.
-3. Select an EMG channel and click **Add tremor segment**. Drag the shaded segment or its edges to adjust it. Add or remove segments as needed. These annotations are saved per EMG channel and per recording. The EMG menu shows how many segments are saved for each channel. Reopening Crop Data selects a channel with saved segments and shows its saved times immediately, even while the waveform loads.
+3. Scroll through the **EMG channels** section. Every EMG channel has its own waveform, **Add tremor segment** and **Remove selected segment** buttons, and list of tremor segments. Drag a shaded segment or its edges to adjust it. Each channel's annotations save separately for the current recording and appear immediately when reopened, while waveforms load. The lists retain the original saved times, including segments outside the displayed range. Scrolling over a waveform moves through the page; Control-scroll zooms that waveform within the chosen range.
+
+Exports use Span for all recordings by default, including recordings that have not been reopened and still have older Whole recording or first-N-spike choices saved. If you explicitly apply an alternative range to the recording currently selected in Crop Data, the export honors that recording's current choice. Each EMG channel's exported tremor intervals are clipped independently to the exported range; the saved original segment times are retained.
 
 Changes save to Viz Test's separate annotation database. The original recordings stay read-only. Click **Export good_channels.json** to export every discovered recording, its saved spike channel and cluster counts, patient-level ECoG choices, channel labels, unit review, and EMG tremor segments.
 
-The JSON format is `viz-test-good-channels-v2`. Each recording includes:
+The JSON format is `viz-test-good-channels-v3`. Each recording includes:
 
-- `crop.mode`: `whole_recording` or `first_n_spikes`.
-- `crop.requested_spikes`: null for whole recordings, otherwise N.
-- `crop.interval_seconds`: `{ "start": ..., "end": ... }` for a usable range. Whole recordings use 0 through the recording duration. An unavailable recording or an invalid/incomplete requested crop has a null interval.
-- `status`: `whole_recording`, `crop_ready`, `insufficient_spikes`, or a status explaining an outdated/missing sort or label.
-- `single_unit_analysis_ready`: true for a current accepted saved cluster using the whole recording or a valid requested crop. There is no 1,000-spike minimum for this flag.
+- `crop.mode`: `span`, `whole_recording`, or `first_n_spikes`.
+- `crop.requested_spikes`: N for a first-N-spike crop; null for Span and whole recordings.
+- `crop.interval_seconds`: `{ "start": ..., "end": ... }` for a usable range. Span uses the current saved spike-sorting segment; whole recordings use 0 through the recording duration. An unavailable recording or an invalid/incomplete requested crop has a null interval.
+- `status`: `span_ready`, `span_unavailable`, `whole_recording`, `crop_ready`, `insufficient_spikes`, or a status explaining an outdated/missing sort or label.
+- `single_unit_analysis_ready`: true for a current accepted saved cluster using Span, the whole recording, or a valid requested crop. There is no 1,000-spike minimum for this flag.
 
-`first_1000_spikes_seconds` remains as a compatibility field and is populated only for a valid crop of exactly 1,000 spikes. Consumers should use `crop.interval_seconds` and the v2 status values. Full recordings retain every saved tremor interval; valid spike crops clip exported tremor intervals to the chosen range. The database retains the original segment times. Existing JSON exports must be regenerated.
+`first_1000_spikes_seconds` remains as a compatibility field and is populated only for a valid crop of exactly 1,000 spikes. Consumers should use `crop.interval_seconds` and the v3 mode/status values. Full recordings retain every saved tremor interval; Span and valid spike crops clip exported tremor intervals to the chosen range, separately for each EMG channel. The database retains the original segment times. Existing JSON exports must be regenerated.
 
 For `.mpx` recordings, `spike_channels` lists recorded SPK channels. For `.plx` recordings, it lists recorded channels labeled Spike, including saved sorted channels if a file is temporarily unavailable. A listed channel alone does not indicate that its unit review has been accepted.
 
@@ -50,7 +52,7 @@ Open **Sort spikes** for a spike channel. The window contains sorting controls, 
 
 Click **Accept unit** or **Reject unit** to save the selected cluster and review notes and return to the recording. For an unchanged saved cluster, these buttons update only its review; rerunning the sort or changing clusters saves the new selection with the decision. The saved decision appears when reopened. Clusters below 1,000 spikes display a warning but can still be accepted and use the whole recording or a smaller crop. Earlier review notes and assessments are retained. Reviews become stale if the saved sort or selected cluster changes.
 
-Crop Data displays the single-unit review state. An accepted cluster can be exported using the whole recording or a valid first-N-spike crop, including clusters below 1,000 spikes. `single_unit_analysis_ready` requires a current compatible saved sort and an accepted decision; an incomplete or stale requested crop makes it false. This flag records the app's review and range state, not a separate certification of study eligibility.
+Crop Data displays the single-unit review state. An accepted cluster can be exported using Span, the whole recording, or a valid first-N-spike crop, including clusters below 1,000 spikes. `single_unit_analysis_ready` requires a current compatible saved sort and an accepted decision; an incomplete or stale requested crop makes it false. This flag records the app's review and range state, not a separate certification of study eligibility.
 
 ## Build from a clone
 
