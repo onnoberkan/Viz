@@ -7,8 +7,8 @@ import sqlite3
 import sys
 import time
 APP_STARTED = time.perf_counter()
-VERSION = '3.6.0'
-BUILD = '83'
+VERSION = '3.6.1'
+BUILD = '84'
 import numpy as np
 from PySide6.QtCore import Qt, QObject, Signal, QRunnable, QThreadPool, QTimer, QEvent
 from PySide6.QtGui import QColor, QBrush, QIcon, QPixmap, QPainter
@@ -156,10 +156,11 @@ class Viewer(QMainWindow):
         types.addStretch(1);ll.addLayout(types)
         self.only_good=QCheckBox('Only good recordings');self.only_good.setToolTip('Show flagged recordings and patients with at least one matching recording.');self.only_good.toggled.connect(lambda checked:self.recording_filter_changed(self.only_good,checked));ll.addWidget(self.only_good)
         self.only_bad=QCheckBox('Only bad recordings');self.only_bad.setToolTip('Show recordings not marked good, including rejected single-unit sorts.');self.only_bad.toggled.connect(lambda checked:self.recording_filter_changed(self.only_bad,checked));ll.addWidget(self.only_bad)
+        self.show_movement=QCheckBox('Show movement recordings');self.show_movement.setToolTip('Show recordings with saved tremor segments, whether marked good or not. Includes segments outside the current crop.');self.show_movement.toggled.connect(lambda checked:self.recording_filter_changed(self.show_movement,checked));ll.addWidget(self.show_movement)
         self.search=QLineEdit(placeholderText='Search patients…',clearButtonEnabled=True);self.search.textChanged.connect(self.filter);ll.addWidget(self.search)
         self.tree=QTreeWidget(headerHidden=True,indentation=12);self.tree.currentItemChanged.connect(self.choose);self.tree.itemExpanded.connect(self.expanded);ll.addWidget(self.tree,1)
         self.sort_total=QLabel('0 patients · 0 sorted neurons');self.sort_total.setObjectName('muted');self.sort_total.setWordWrap(False)
-        self.sort_total_help='Totals for the patients listed under the file-type, Only good recordings, and Only bad recordings filters; searching does not change them. Each saved selected cluster counts as one neuron per recording/channel. Historical, cleared and mismatched-span results are excluded.'
+        self.sort_total_help='Totals for the patients listed under the file-type, Only good recordings, Only bad recordings, and Show movement recordings filters; searching does not change them. Each saved selected cluster counts as one neuron per recording/channel. Historical, cleared and mismatched-span results are excluded.'
         self.sort_total.setToolTip(self.sort_total_help)
         ll.addWidget(self.sort_total);split.addWidget(left)
         right,rl=page();header=QHBoxLayout();self.title=QLabel('Choose a patient');self.title.setObjectName('heading');self.title.setWordWrap(True);header.addWidget(self.title,1)
@@ -426,11 +427,12 @@ class Viewer(QMainWindow):
                 item=parent.child(j);child=item.data(0,Qt.UserRole)
                 if child and child[0]=='view' and child[1]<len(self.views):self.label_recording(item,self.views[child[1]])
     def recording_filter_active(self):
-        return self.only_good.isChecked() or self.only_bad.isChecked()
+        return self.only_good.isChecked() or self.only_bad.isChecked() or self.show_movement.isChecked()
     def recording_filter_changed(self,source,checked):
         if checked:
-            other=self.only_bad if source is self.only_good else self.only_good
-            other.blockSignals(True);other.setChecked(False);other.blockSignals(False)
+            for other in (self.only_good,self.only_bad,self.show_movement):
+                if other is not source:
+                    other.blockSignals(True);other.setChecked(False);other.blockSignals(False)
         self.format_changed()
     def patient_files(self,name):
         if self.recording_filter_active():return self.filtered_files.get(name,[])
@@ -456,14 +458,17 @@ class Viewer(QMainWindow):
         self.filtered_records={};self.filtered_files={}
         if not self.recording_filter_active():return
         try:
-            good=self.flags.good_recordings()
-            self.filtered_records=good
-            if self.only_bad.isChecked():
-                self.filtered_records={}
-                for paths in catalog.values():
-                    for path in paths:
-                        key,sources=self.flags.paths_identity([path])
-                        if key not in good:self.filtered_records[key]=frozenset(json.loads(sources))
+            if self.show_movement.isChecked():
+                self.filtered_records=self.flags.movement_recordings()
+            else:
+                good=self.flags.good_recordings()
+                self.filtered_records=good
+                if self.only_bad.isChecked():
+                    self.filtered_records={}
+                    for paths in catalog.values():
+                        for path in paths:
+                            key,sources=self.flags.paths_identity([path])
+                            if key not in good:self.filtered_records[key]=frozenset(json.loads(sources))
             for name in catalog:
                 available={relative:path for relative,path in self.catalog_sources[name].items()
                            if self.type_shown(path)}
@@ -472,7 +477,7 @@ class Viewer(QMainWindow):
                     if sources and sources<=available.keys():wanted.update(sources)
                 if wanted:self.filtered_files[name]=[path for relative,path in available.items() if relative in wanted]
         except (OSError,sqlite3.Error,ValueError,TypeError) as error:
-            for box in (self.only_good,self.only_bad):
+            for box in (self.only_good,self.only_bad,self.show_movement):
                 box.blockSignals(True);box.setChecked(False);box.blockSignals(False)
             QMessageBox.warning(self,'Cannot filter recordings',f'Could not read {self.flags.path}:\n{error}')
     def format_changed(self):
@@ -498,7 +503,9 @@ class Viewer(QMainWindow):
             if not self.patient_files(name):continue
             item=QTreeWidgetItem(self.tree);item.setData(0,Qt.UserRole,('patient',name));self.label_patient(item,name);QTreeWidgetItem(item,[''])
         self.tree.blockSignals(False);self.filter()
-        if not self.tree.topLevelItemCount():self.note.setText('No '+('good' if self.only_good.isChecked() else 'bad')+' recordings match these filters.' if self.recording_filter_active() else 'No recordings match the ticked file types.')
+        if not self.tree.topLevelItemCount():
+            kind='movement' if self.show_movement.isChecked() else 'good' if self.only_good.isChecked() else 'bad'
+            self.note.setText(f'No {kind} recordings match these filters.' if self.recording_filter_active() else 'No recordings match the ticked file types.')
         self.catalog_loaded=True
     def expanded(self,item):
         data=item.data(0,Qt.UserRole)
@@ -662,7 +669,7 @@ class Viewer(QMainWindow):
             self.revisions['crop_emg']=self.revisions.get('crop_emg',0)+1
             if self.crop_dialog is dialog:self.crop_dialog=None
             dialog.deleteLater()
-            if dialog.good_filter_changed and self.recording_filter_active():self.list_patients(self.catalog)
+            if self.show_movement.isChecked() or (dialog.good_filter_changed and self.recording_filter_active()):self.list_patients(self.catalog)
         dialog.finished.connect(finished);dialog.show()
     def show_crop_recording(self,view):
         identity=self.flags.identity(view)[0]

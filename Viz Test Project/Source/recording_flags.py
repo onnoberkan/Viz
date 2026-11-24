@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 from pathlib import Path
 import sqlite3
 import library_paths
@@ -97,6 +98,27 @@ class RecordingFlags:
             return {}
         return {key: frozenset(json.loads(sources)) for key, sources in
                 self.connect().execute('SELECT recording_id, source_files FROM recording_flags WHERE good=1')}
+
+    def movement_recordings(self):
+        """Use original saved tremor intervals, independent of quality or crop range."""
+        if self.connection is None and not self.path.exists():
+            return {}
+        connection = self.connect()
+        if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='crop_reviews'").fetchone():
+            return {}
+        recordings = {}
+        for key, sources, tremors in connection.execute('SELECT recording_id,source_files,tremors FROM crop_reviews'):
+            channels = json.loads(tremors)
+            if not isinstance(channels, dict):
+                raise ValueError('Saved tremor markings must be grouped by channel.')
+            marked = any(isinstance(pair, list) and len(pair) == 2
+                         and all(type(value) in (int, float) and math.isfinite(value) for value in pair)
+                         and pair[0] < pair[1]
+                         for intervals in channels.values() if isinstance(intervals, list)
+                         for pair in intervals)
+            if marked:
+                recordings[key] = frozenset(json.loads(sources))
+        return recordings
 
     def set_good(self, view, patient, good):
         key, sources = self.identity(view)
