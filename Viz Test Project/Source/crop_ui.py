@@ -104,6 +104,7 @@ class CropDialog(QDialog):
         self.viewer=viewer;self.flags=viewer.flags;self.store=CropStore(self.flags)
         self.patient=viewer.patient;self.views=list(views)
         self.view=None;self.review=None;self.channels=[];self.sorted={};self.roles={};self.emg_panels={};self.emg_revision=0
+        self.good_saved=False;self.good_filter_changed=False
         self.setWindowTitle(f'Crop Data · {self.patient}')
         self.resize(1180,760)
         layout=QVBoxLayout(self)
@@ -115,6 +116,9 @@ class CropDialog(QDialog):
         right=QWidget();rl=QVBoxLayout(right);split.addWidget(right);split.setSizes([290,890])
         crop_row=QHBoxLayout();crop_row.addWidget(QLabel('Spike channel'))
         self.spike_channel=QComboBox();crop_row.addWidget(self.spike_channel,1)
+        self.good_recording=QCheckBox('Good recording');self.good_recording.setEnabled(False)
+        self.good_recording.setToolTip('Mark the selected recording as good. Changes save automatically.')
+        self.good_recording.toggled.connect(self.mark_good_recording);crop_row.addWidget(self.good_recording)
         rl.addLayout(crop_row)
         crop_row=QHBoxLayout();crop_row.addWidget(QLabel('Crop To'))
         self.crop_mode=QComboBox();self.crop_mode.addItem('Span','span')
@@ -126,12 +130,16 @@ class CropDialog(QDialog):
         self.crop_button=QPushButton('Apply range');crop_row.addWidget(self.crop_button)
         rl.addLayout(crop_row)
         self.crop_status=QLabel();self.crop_status.setWordWrap(True);rl.addWidget(self.crop_status)
-        rl.addWidget(QLabel('Good ECoG channels for this patient (shared across recordings)'))
+        rl.addWidget(QLabel('Good ECoG channels in this recording (choices shared within patient)'))
         self.ecog=QListWidget();self.ecog.setMaximumHeight(145);rl.addWidget(self.ecog)
         rl.addWidget(QLabel('EMG channels · scroll to inspect each waveform and its tremor segments'))
         self.emg_scroll=QScrollArea();self.emg_scroll.setWidgetResizable(True);rl.addWidget(self.emg_scroll,1)
         bottom=QHBoxLayout();self.message=QLabel();self.message.setWordWrap(True);bottom.addWidget(self.message,1)
         self.export_button=QPushButton('Export good_channels.json');bottom.addWidget(self.export_button)
+        self.next_patient_button=QPushButton('Next patient');bottom.addWidget(self.next_patient_button)
+        following=self.next_patient_name()
+        self.next_patient_button.setEnabled(following is not None)
+        self.next_patient_button.setToolTip(f'Open Crop Data for {following}.' if following else 'No later patient in the current patient list.')
         rl.addLayout(bottom)
         for view in self.views:self.recordings.addItem(view.label)
         self.recordings.currentRowChanged.connect(self.select_recording)
@@ -139,7 +147,33 @@ class CropDialog(QDialog):
         self.crop_button.clicked.connect(self.compute_crop)
         self.ecog.itemChanged.connect(self.mark_ecog)
         self.export_button.clicked.connect(self.export_json)
-        if self.views:self.recordings.setCurrentRow(0)
+        self.next_patient_button.clicked.connect(self.next_patient)
+        if self.views:
+            active=self.flags.identity(viewer.view)[0] if viewer.view is not None else None
+            index=next((i for i,view in enumerate(self.views) if self.flags.identity(view)[0]==active),0)
+            self.recordings.setCurrentRow(index)
+
+    def next_patient_name(self):
+        patients=[]
+        tree=self.viewer.tree
+        for index in range(tree.topLevelItemCount()):
+            item=tree.topLevelItem(index);data=item.data(0,Qt.UserRole)
+            if not item.isHidden() and data and data[0]=='patient':patients.append(data[1])
+        if self.patient not in patients:return None
+        index=patients.index(self.patient)+1
+        return patients[index] if index<len(patients) else None
+
+    def next_patient(self):
+        name=self.next_patient_name()
+        if name is None:return
+        if self.view is not None and not self.save():return
+        viewer=self.viewer
+        if not viewer.save_neuron_note():return
+        geometry=self.geometry()
+        viewer.open_patient(name)
+        if viewer.patient!=name:return
+        viewer.open_crop_data()
+        if viewer.crop_dialog is not None:viewer.crop_dialog.setGeometry(geometry)
 
     def save(self):
         if self.view is None:return False
@@ -151,11 +185,35 @@ class CropDialog(QDialog):
             self.viewer.apply_crop_view()
         return True
 
+    def sync_good_recording(self, view, good):
+        if self.view is None or self.flags.identity(self.view)[0]!=self.flags.identity(view)[0]:return
+        self.good_saved=bool(good)
+        self.good_recording.blockSignals(True);self.good_recording.setChecked(self.good_saved);self.good_recording.blockSignals(False)
+
+    def mark_good_recording(self, good):
+        if self.view is None:return
+        try:self.flags.set_good(self.view,self.patient,good)
+        except (OSError,sqlite3.Error,ValueError,TypeError) as error:
+            self.sync_good_recording(self.view,self.good_saved)
+            QMessageBox.warning(self,'Recording flag not saved',str(error));return
+        self.sync_good_recording(self.view,good);self.good_filter_changed=True
+        if self.viewer.view is not None and self.flags.identity(self.viewer.view)[0]==self.flags.identity(self.view)[0]:
+            self.viewer.good_saved=bool(good)
+            self.viewer.good_recording.blockSignals(True);self.viewer.good_recording.setChecked(bool(good));self.viewer.good_recording.blockSignals(False)
+            self.viewer.lock_rating()
+        self.message.setText('Recording marked good and saved.' if good else 'Good recording mark removed and saved.')
+
     def select_recording(self,index):
         if index<0 or index>=len(self.views):return
+        if not self.viewer.show_crop_recording(self.views[index]):
+            previous=next((i for i,view in enumerate(self.views) if view is self.view),-1)
+            self.recordings.blockSignals(True);self.recordings.setCurrentRow(previous);self.recordings.blockSignals(False)
+            return
         self.emg_revision+=1
+        self.good_recording.setEnabled(False)
         self.view=self.views[index]
         try:
+            good=self.flags.is_good(self.view)
             self.review=self.store.load(self.view)
             # Opening a recording always starts at Span, regardless of its last crop choice.
             reset_range=self.review.crop_basis!='span'
@@ -174,6 +232,7 @@ class CropDialog(QDialog):
         except (OSError,sqlite3.Error,ValueError,TypeError,KeyError) as error:
             QMessageBox.warning(self,'Cannot load crop review',str(error));return
         if reset_range and not self.save():return
+        self.sync_good_recording(self.view,good);self.good_recording.setEnabled(True)
         self.spike_channel.blockSignals(True);self.spike_channel.clear()
         for channel in self.spike_candidates:
             key=channel_identity(channel)
@@ -306,16 +365,6 @@ class CropDialog(QDialog):
         self.viewer.submit('crop_emg',load,loaded)
 
     def export_json(self):
-        default=self.flags.path.parents[3]/'Exports/good_channels.json'
-        path,_=QFileDialog.getSaveFileName(self,'Export crop review',str(default),'JSON (*.json)')
-        if not path:return
-        try:
-            document=self.store.export_document(self.viewer.catalog,self.viewer.source_cache,
-                range_overrides={self.flags.identity(self.view)[0]} if self.view is not None else ())
-            target=Path(path);target.parent.mkdir(parents=True,exist_ok=True)
-            temporary=target.with_name(target.name+'.tmp')
-            temporary.write_text(json.dumps(document,indent=2,ensure_ascii=False)+'\n')
-            temporary.replace(target)
-        except (OSError,sqlite3.Error,ValueError,TypeError) as error:
-            QMessageBox.warning(self,'Export failed',str(error));return
-        self.message.setText(f'Exported {len(document["recordings"])} recordings to {target}')
+        from sharing_ui import export_markings
+        export_markings(self.viewer,self,
+            range_overrides={self.flags.identity(self.view)[0]} if self.view is not None else ())

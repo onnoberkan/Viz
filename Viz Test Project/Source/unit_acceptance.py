@@ -94,3 +94,5 @@ class UnitAcceptanceStore:
                 clear_refractory=excluded.clear_refractory,cardiac=excluded.cardiac,
                 cardiac_evidence=excluded.cardiac_evidence,notes=excluded.notes,
                 reviewed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')''', values)
+            if review.decision=='rejected':
+                self.flags.set_good(view,self.flags.channel_patient(view),False)

@@ -54,12 +54,36 @@ class RecordingFlags:
                     changed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now')),
                     origin TEXT NOT NULL DEFAULT 'app'
                 )''')
+                self.backfill_rejected_flags(connection)
                 connection.commit()
             except sqlite3.Error:
                 connection.close()
                 raise
             self.connection = connection
         return self.connection
+
+    @staticmethod
+    def backfill_rejected_flags(connection):
+        tables={row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        connection.execute('''CREATE TABLE IF NOT EXISTS recording_flag_migrations (
+            name TEXT PRIMARY KEY,applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+        marker='rejected_units_not_good_v1'
+        if connection.execute('SELECT 1 FROM recording_flag_migrations WHERE name=?',(marker,)).fetchone():return
+        if not {'unit_acceptance','spike_sorts'}<=tables:
+            connection.execute('INSERT INTO recording_flag_migrations (name) VALUES (?)',(marker,))
+            return
+        rejected='''SELECT u.recording_id FROM unit_acceptance u JOIN spike_sorts s
+            ON s.recording_id=u.recording_id AND s.channel_key=u.channel_key
+            AND s.updated_at=u.sort_updated_at AND s.selected_cluster=u.selected_cluster
+            WHERE u.decision='rejected' '''
+        with connection:
+            connection.execute('''INSERT INTO recording_flag_history
+                (recording_id,patient,recording,old_good,new_good,origin)
+                SELECT recording_id,patient,recording,good,0,'rejected_review_backfill'
+                FROM recording_flags WHERE good=1 AND recording_id IN ('''+rejected+')')
+            connection.execute('''UPDATE recording_flags SET good=0,updated_at=CURRENT_TIMESTAMP
+                WHERE good=1 AND recording_id IN ('''+rejected+')')
+            connection.execute('INSERT INTO recording_flag_migrations (name) VALUES (?)',(marker,))
 
     def is_good(self, view):
         if self.connection is None and not self.path.exists():

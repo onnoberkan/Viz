@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import uuid
 from pathlib import Path
 
 HEMISPHERE_FOLDERS = {'left_hemisphere': 'Left', 'right_hemisphere': 'Right', 'unknown_hemisphere': None}
@@ -13,7 +14,37 @@ _workspaces = {}
 _files = {}
 
 
+def active_workspace():
+    try:
+        relative = (TEST_SUPPORT / 'active-review.txt').read_text().strip()
+        selected = (TEST_SUPPORT / relative).resolve()
+        if (selected.parent == (TEST_SUPPORT / 'Review copies').resolve()
+                and (selected / 'Data/recording_flags.db').is_file()):
+            return selected
+    except OSError:
+        pass
+    return TEST_WORKSPACE
+
+
+def select_workspace(path):
+    selected = Path(path).resolve()
+    if selected != TEST_WORKSPACE and (selected.parent != (TEST_SUPPORT / 'Review copies').resolve()
+                                      or not (selected / 'Data/recording_flags.db').is_file()):
+        raise ValueError('Choose a completed Viz review copy.')
+    TEST_SUPPORT.mkdir(parents=True, exist_ok=True)
+    temporary = TEST_SUPPORT / f'.active-review-{uuid.uuid4().hex}.tmp'
+    try:
+        with temporary.open('x') as file:
+            file.write(str(selected.relative_to(TEST_SUPPORT)))
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, TEST_SUPPORT / 'active-review.txt')
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def open_root(root):
+    _files.clear()
     root = Path(root).resolve()
     library = root
     try:
@@ -40,8 +71,8 @@ def open_root(root):
 def workspace(root):
     root = Path(root).resolve()
     if root in (TEST_RECORDINGS, TEST_WORKSPACE.parent) or (root / '00 Viz').is_dir():
-        return TEST_WORKSPACE
-    return _workspaces.get(root)
+        return active_workspace()
+    return active_workspace() if root in _workspaces else None
 
 
 def is_library(root):
@@ -98,4 +129,4 @@ def data_dir(root):
 
 
 def database_path(root):
-    return TEST_WORKSPACE / 'Data/recording_flags.db'
+    return active_workspace() / 'Data/recording_flags.db'

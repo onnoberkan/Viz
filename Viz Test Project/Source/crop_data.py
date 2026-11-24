@@ -210,6 +210,8 @@ class CropStore:
         range_overrides=frozenset(range_overrides)
         connection=self.flags.connect()
         self.ensure(connection)
+        good_recordings={key:bool(good) for key,good in connection.execute(
+            'SELECT recording_id,good FROM recording_flags')}
         labels_by_patient=ChannelRoleStore(self.flags).all_labels()
         row_query='''SELECT spike_channel,crop_start,crop_end,detected_spikes,
             selected_cluster,selected_cluster_spikes,crop_basis,sort_updated_at,tremors,good_ecog,requested_spikes
@@ -255,6 +257,7 @@ class CropStore:
                     except (OSError,ValueError,KeyError,TypeError,struct.error):
                         pass
                 entry={'patient':patient,'recording_path':str(path.resolve()),
+                       'good_recording':good_recordings.get(key,False),
                        'recording_id':key,'status':'span_ready','spike_channel':None,
                        'spike_channels':[],
                        'channel_labels':[],

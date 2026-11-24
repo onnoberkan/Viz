@@ -7,8 +7,8 @@ import sqlite3
 import sys
 import time
 APP_STARTED = time.perf_counter()
-VERSION = '3.5.8'
-BUILD = '76'
+VERSION = '3.6.0'
+BUILD = '83'
 import numpy as np
 from PySide6.QtCore import Qt, QObject, Signal, QRunnable, QThreadPool, QTimer, QEvent
 from PySide6.QtGui import QColor, QBrush, QIcon, QPixmap, QPainter
@@ -154,11 +154,12 @@ class Viewer(QMainWindow):
                                  ('.plx','PLX','Plexon-format .plx copies from the lab server (UCSF_141 onward). They were converted from APM recordings (20 kHz) or Alpha Omega MAP recordings (24 kHz), not recorded on a Plexon system.')):
             box=QCheckBox(label);box.setChecked(True);box.setToolTip(tip+' Untick to hide these recordings and patients who only have them.');box.toggled.connect(self.format_changed);types.addWidget(box);self.type_boxes[suffix]=box
         types.addStretch(1);ll.addLayout(types)
-        self.only_good=QCheckBox('Only good recordings');self.only_good.setToolTip('Show flagged recordings and patients with at least one matching recording.');self.only_good.toggled.connect(self.format_changed);ll.addWidget(self.only_good)
+        self.only_good=QCheckBox('Only good recordings');self.only_good.setToolTip('Show flagged recordings and patients with at least one matching recording.');self.only_good.toggled.connect(lambda checked:self.recording_filter_changed(self.only_good,checked));ll.addWidget(self.only_good)
+        self.only_bad=QCheckBox('Only bad recordings');self.only_bad.setToolTip('Show recordings not marked good, including rejected single-unit sorts.');self.only_bad.toggled.connect(lambda checked:self.recording_filter_changed(self.only_bad,checked));ll.addWidget(self.only_bad)
         self.search=QLineEdit(placeholderText='Search patients…',clearButtonEnabled=True);self.search.textChanged.connect(self.filter);ll.addWidget(self.search)
         self.tree=QTreeWidget(headerHidden=True,indentation=12);self.tree.currentItemChanged.connect(self.choose);self.tree.itemExpanded.connect(self.expanded);ll.addWidget(self.tree,1)
         self.sort_total=QLabel('0 patients · 0 sorted neurons');self.sort_total.setObjectName('muted');self.sort_total.setWordWrap(False)
-        self.sort_total_help='Totals for the patients listed under the file-type and Only good recordings filters; searching does not change them. Each saved selected cluster counts as one neuron per recording/channel. Historical, cleared and mismatched-span results are excluded.'
+        self.sort_total_help='Totals for the patients listed under the file-type, Only good recordings, and Only bad recordings filters; searching does not change them. Each saved selected cluster counts as one neuron per recording/channel. Historical, cleared and mismatched-span results are excluded.'
         self.sort_total.setToolTip(self.sort_total_help)
         ll.addWidget(self.sort_total);split.addWidget(left)
         right,rl=page();header=QHBoxLayout();self.title=QLabel('Choose a patient');self.title.setObjectName('heading');self.title.setWordWrap(True);header.addWidget(self.title,1)
@@ -194,6 +195,12 @@ class Viewer(QMainWindow):
         self.note=QLabel('');self.note.setObjectName('muted');rl.addWidget(self.note);split.addWidget(right);split.setSizes([270,970])
         menu=self.menuBar().addMenu('File')
         for title,fn in [('Choose folder…',self.choose_folder),('Refresh',self.scan),('Reset view',self.reset_view),('Save image…',self.save_image),('Recording details…',self.details)]:menu.addAction(title).triggered.connect(fn)
+        from sharing_ui import export_markings, import_markings, use_local_markings, choose_markings_copy
+        menu.addSeparator()
+        menu.addAction('Export all markings…').triggered.connect(lambda:export_markings(self))
+        menu.addAction('Import markings…').triggered.connect(lambda:import_markings(self))
+        menu.addAction('Choose saved markings…').triggered.connect(lambda:choose_markings_copy(self))
+        menu.addAction('Use my local markings').triggered.connect(lambda:use_local_markings(self))
         QTimer.singleShot(0,self.scan)
     def eventFilter(self,watched,event):
         if event.type()==QEvent.Wheel and watched is not self.trace_area.viewport():
@@ -326,6 +333,8 @@ class Viewer(QMainWindow):
         box=self.type_boxes.get(Path(path).suffix.lower());return box is None or box.isChecked()
     def scan(self):
         if not self.save_neuron_note():return
+        imported=library_paths.active_workspace()!=library_paths.TEST_WORKSPACE
+        self.setWindowTitle('Viz Test — '+('Imported markings · '+library_paths.active_workspace().name if imported else 'Read-only recordings'))
         if self.crop_dialog:self.crop_dialog.close()
         self.catalog_loaded=False;self.sort_progress={}
         self.sort_total.setText('Finding patients…')
@@ -416,8 +425,15 @@ class Viewer(QMainWindow):
             for j in range(parent.childCount()):
                 item=parent.child(j);child=item.data(0,Qt.UserRole)
                 if child and child[0]=='view' and child[1]<len(self.views):self.label_recording(item,self.views[child[1]])
+    def recording_filter_active(self):
+        return self.only_good.isChecked() or self.only_bad.isChecked()
+    def recording_filter_changed(self,source,checked):
+        if checked:
+            other=self.only_bad if source is self.only_good else self.only_good
+            other.blockSignals(True);other.setChecked(False);other.blockSignals(False)
+        self.format_changed()
     def patient_files(self,name):
-        if self.only_good.isChecked():return self.filtered_files.get(name,[])
+        if self.recording_filter_active():return self.filtered_files.get(name,[])
         return [p for p in self.catalog[name] if self.type_shown(p)]
     def index_catalog_sources(self,catalog):
         self.catalog_sources={}
@@ -431,16 +447,23 @@ class Viewer(QMainWindow):
             self.catalog_sources[name]=available
     def available_sources(self,name):
         sources=self.catalog_sources.get(name,{})
-        if self.only_good.isChecked():
+        if self.recording_filter_active():
             wanted=set(self.filtered_files.get(name,[]))
             return {relative for relative,path in sources.items() if path in wanted}
         return {relative for relative,path in sources.items()
                 if self.type_shown(path)}
     def load_recording_filter(self,catalog):
         self.filtered_records={};self.filtered_files={}
-        if not self.only_good.isChecked():return
+        if not self.recording_filter_active():return
         try:
-            self.filtered_records=self.flags.good_recordings()
+            good=self.flags.good_recordings()
+            self.filtered_records=good
+            if self.only_bad.isChecked():
+                self.filtered_records={}
+                for paths in catalog.values():
+                    for path in paths:
+                        key,sources=self.flags.paths_identity([path])
+                        if key not in good:self.filtered_records[key]=frozenset(json.loads(sources))
             for name in catalog:
                 available={relative:path for relative,path in self.catalog_sources[name].items()
                            if self.type_shown(path)}
@@ -449,7 +472,8 @@ class Viewer(QMainWindow):
                     if sources and sources<=available.keys():wanted.update(sources)
                 if wanted:self.filtered_files[name]=[path for relative,path in available.items() if relative in wanted]
         except (OSError,sqlite3.Error,ValueError,TypeError) as error:
-            self.only_good.blockSignals(True);self.only_good.setChecked(False);self.only_good.blockSignals(False)
+            for box in (self.only_good,self.only_bad):
+                box.blockSignals(True);box.setChecked(False);box.blockSignals(False)
             QMessageBox.warning(self,'Cannot filter recordings',f'Could not read {self.flags.path}:\n{error}')
     def format_changed(self):
         if self.catalog:
@@ -474,7 +498,7 @@ class Viewer(QMainWindow):
             if not self.patient_files(name):continue
             item=QTreeWidgetItem(self.tree);item.setData(0,Qt.UserRole,('patient',name));self.label_patient(item,name);QTreeWidgetItem(item,[''])
         self.tree.blockSignals(False);self.filter()
-        if not self.tree.topLevelItemCount():self.note.setText('No good recordings match these filters.' if self.only_good.isChecked() else 'No recordings match the ticked file types.')
+        if not self.tree.topLevelItemCount():self.note.setText('No '+('good' if self.only_good.isChecked() else 'bad')+' recordings match these filters.' if self.recording_filter_active() else 'No recordings match the ticked file types.')
         self.catalog_loaded=True
     def expanded(self,item):
         data=item.data(0,Qt.UserRole)
@@ -497,7 +521,7 @@ class Viewer(QMainWindow):
         self.submit('library',lambda:reader.recordings(files,cache),self.list_views)
     def list_views(self,result):
         self.views,self.issues=result
-        if self.only_good.isChecked():self.views=[view for view in self.views if self.flags.identity(view)[0] in self.filtered_records]
+        if self.recording_filter_active():self.views=[view for view in self.views if self.flags.identity(view)[0] in self.filtered_records]
         self.load_sort_progress()
         self.tree.blockSignals(True)
         parent=next((self.tree.topLevelItem(i) for i in range(self.tree.topLevelItemCount()) if self.tree.topLevelItem(i).data(0,Qt.UserRole)==('patient',self.patient)),None)
@@ -621,6 +645,12 @@ class Viewer(QMainWindow):
     def open_crop_data(self):
         if not self.patient:return
         if self.crop_dialog:
+            if self.view is not None:
+                active=self.flags.identity(self.view)[0]
+                index=next((i for i,view in enumerate(self.crop_dialog.views)
+                            if self.flags.identity(view)[0]==active),-1)
+                if index>=0 and index!=self.crop_dialog.recordings.currentRow():
+                    self.crop_dialog.recordings.setCurrentRow(index)
             self.crop_dialog.raise_();self.crop_dialog.activateWindow();return
         from crop_ui import CropDialog
         try:views,_=reader.recordings(self.catalog[self.patient],self.source_cache)
@@ -632,7 +662,32 @@ class Viewer(QMainWindow):
             self.revisions['crop_emg']=self.revisions.get('crop_emg',0)+1
             if self.crop_dialog is dialog:self.crop_dialog=None
             dialog.deleteLater()
+            if dialog.good_filter_changed and self.recording_filter_active():self.list_patients(self.catalog)
         dialog.finished.connect(finished);dialog.show()
+    def show_crop_recording(self,view):
+        identity=self.flags.identity(view)[0]
+        spectra_geometry=self.spectrum_dialog.geometry() if self.spectrum_dialog is not None else None
+        if self.view is None or self.flags.identity(self.view)[0]!=identity:self.select_view(view)
+        if self.view is None or self.flags.identity(self.view)[0]!=identity:return False
+        selected_item=None
+        for index,candidate in enumerate(self.views):
+            if self.flags.identity(candidate)[0]!=identity:continue
+            for i in range(self.tree.topLevelItemCount()):
+                parent=self.tree.topLevelItem(i)
+                if parent.data(0,Qt.UserRole)!=('patient',self.patient):continue
+                for j in range(parent.childCount()):
+                    child=parent.child(j)
+                    if child.data(0,Qt.UserRole)==('view',index):
+                        selected_item=child;break
+                break
+            break
+        self.tree.blockSignals(True);self.tree.setCurrentItem(selected_item);self.tree.blockSignals(False)
+        if spectra_geometry is not None and self.spectrum_dialog is None:
+            self.open_spectra()
+            if self.spectrum_dialog is not None:self.spectrum_dialog.setGeometry(spectra_geometry)
+            if self.crop_dialog is not None:self.crop_dialog.raise_()
+        elif self.spectrum_dialog is not None:self.load_available_channels();self.update_spectra()
+        return True
     def span_range_changed(self):
         self.apply_crop_view()
         if (self.view is not None and self.crop_dialog is not None and self.crop_dialog.view is not None
@@ -781,6 +836,10 @@ class Viewer(QMainWindow):
         except (OSError,sqlite3.Error,ValueError) as error:
             QMessageBox.warning(self,'Cannot load recording flag',f'Could not read {self.flags.path}:\n{error}');return
         self.good_recording.blockSignals(True);self.good_recording.setChecked(self.good_saved);self.good_recording.blockSignals(False)
+        self.sync_crop_good_recording()
+    def sync_crop_good_recording(self):
+        if self.crop_dialog is not None and self.view is not None:
+            self.crop_dialog.sync_good_recording(self.view,self.good_saved)
     def lock_rating(self):
         self.rating_unlocked=False;self.good_recording.setEnabled(False);self.rating_lock.setText('Unlock rating')
     def toggle_rating_lock(self):
@@ -798,8 +857,8 @@ class Viewer(QMainWindow):
             self.good_recording.blockSignals(True);self.good_recording.setChecked(self.good_saved);self.good_recording.blockSignals(False)
             self.lock_rating()
             QMessageBox.warning(self,'Recording flag not saved',f'Could not save to {self.flags.path}:\n{error}');return
-        self.good_saved=good;self.lock_rating()
-        if self.only_good.isChecked() and not good:self.list_patients(self.catalog)
+        self.good_saved=good;self.lock_rating();self.sync_crop_good_recording()
+        if self.recording_filter_active():self.list_patients(self.catalog)
     def reset_view(self):
         if self.view and self.selected_channels:
             start=self.crop_span.start if self.crop_span else 0.
@@ -984,6 +1043,7 @@ class Viewer(QMainWindow):
         except (OSError,sqlite3.Error,ValueError,TypeError) as error:
             QMessageBox.warning(self,'Could not mark recording good',str(error));return
         self.good_saved=True;self.good_recording.blockSignals(True);self.good_recording.setChecked(True);self.good_recording.blockSignals(False)
+        self.sync_crop_good_recording()
     def open_spike_sorting(self):
         from spike_sort_ui import SortDialog
         self.update_sort_button()
@@ -1012,14 +1072,18 @@ class Viewer(QMainWindow):
                 UnitAcceptanceStore(self.flags).save(view,channel,applied,review)
             except (OSError,sqlite3.Error,ValueError,TypeError) as error:
                 QMessageBox.warning(dialog,'Spike sorting not saved',str(error));return
-            self.mark_sorted_good(view);self.refresh_spike_sorts();self.refresh_sort_progress();self.apply_crop_view();dialog.accept()
+            if review.decision=='needs_review':self.mark_sorted_good(view)
+            else:self.restore_good()
+            self.refresh_spike_sorts();self.refresh_sort_progress();self.apply_crop_view();dialog.accept()
+            if self.recording_filter_active():QTimer.singleShot(0,self.format_changed)
         def save_review(review):
             if self.view is not view or self.span_editor.span!=span or saved is None:return
             try:UnitAcceptanceStore(self.flags).save(view,channel,saved,review,expected_revision=saved_revision)
             except (OSError,sqlite3.Error,ValueError,TypeError) as error:
                 QMessageBox.warning(dialog,'Unit review not saved',str(error));return
             dialog.set_review(review)
-            self.refresh_sort_progress();dialog.accept()
+            self.restore_good();self.refresh_sort_progress();dialog.accept()
+            if self.recording_filter_active():QTimer.singleShot(0,self.format_changed)
         def clear():
             if self.sort_dialog is not dialog or self.view is not view:return
             try:SpikeSortStore(self.flags).clear(view,channel)
