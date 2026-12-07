@@ -100,7 +100,7 @@ class RecordingFlags:
                 self.connect().execute('SELECT recording_id, source_files FROM recording_flags WHERE good=1')}
 
     def movement_recordings(self):
-        """Use original saved tremor intervals, independent of quality or crop range."""
+        """Use original saved movement intervals (any type but rest), independent of quality or crop range."""
         if self.connection is None and not self.path.exists():
             return {}
         connection = self.connect()
@@ -111,8 +111,8 @@ class RecordingFlags:
             channels = json.loads(tremors)
             if not isinstance(channels, dict):
                 raise ValueError('Saved tremor markings must be grouped by channel.')
-            marked = any(isinstance(pair, list) and len(pair) == 2
-                         and all(type(value) in (int, float) and math.isfinite(value) for value in pair)
+            marked = any(isinstance(pair, list) and len(pair) in (2, 3) and pair[2:] != ['rest']
+                         and all(type(value) in (int, float) and math.isfinite(value) for value in pair[:2])
                          and pair[0] < pair[1]
                          for intervals in channels.values() if isinstance(intervals, list)
                          for pair in intervals)

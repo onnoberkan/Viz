@@ -41,10 +41,15 @@ def use_selected_cluster(review, saved, revision, count=1000):
     review.crop_basis = 'selected_cluster'
 
 
+# An EMG span is saved as [start, end, type]. Spans saved before types existed are [start, end].
+SPAN_TYPES = {'rest': 'Rest', 'tremor': 'Involuntary movement (tremor)',
+              'voluntary': 'Voluntary movement', 'sustained': 'Sustained muscle contraction'}
+
+
 def clipped_intervals(intervals, span):
     if span is None:
         return [list(pair) for pair in intervals]
-    return [[max(float(a), span.start), min(float(b), span.end)] for a, b in intervals
+    return [[max(float(a), span.start), min(float(b), span.end), *kind] for a, b, *kind in intervals
             if max(float(a), span.start) < min(float(b), span.end)]
 
 
@@ -161,7 +166,8 @@ class CropStore:
                 raise ValueError('Choose at least 2 spikes for a crop.')
         if review.crop is not None:review.crop.validate(view.duration)
         for intervals in review.tremors.values():
-            for start, end in intervals:
+            for start, end, *kind in intervals:
+                if kind and (len(kind)>1 or kind[0] not in SPAN_TYPES):raise ValueError('Unknown EMG span type.')
                 RecordingSpan(float(start), float(end)).validate(view.duration)
         key, sources = self.flags.identity(view)
         values=(key,sources,patient,review.spike_channel,
@@ -266,7 +272,7 @@ class CropStore:
                        'first_1000_spikes_seconds':None,
                        'crop':{'mode':'span','requested_spikes':None,'interval_seconds':None},
                        'single_unit_review':None,'single_unit_analysis_ready':False,
-                       'emg_tremor_segments':[],'good_ecog_channels':[]}
+                       'emg_tremor_segments':[],'emg_spans':[],'good_ecog_channels':[]}
                 if path.suffix.lower()=='.plx':
                     entry['channel_labels']=[{'channel':channel[0],'channel_key':channel,
                         'label':saved_labels[self.flags.channel_selector(tuple(channel))]}
@@ -395,5 +401,11 @@ class CropStore:
                     for segment in entry['emg_tremor_segments']:
                         segment['intervals_seconds']=(clipped_intervals(segment['intervals_seconds'],selected_span)
                                                       if selected_span else [])
+                # Every span with its type. emg_tremor_segments keeps its [start, end] movement intervals.
+                for segment in entry['emg_tremor_segments']:
+                    intervals=segment['intervals_seconds']
+                    entry['emg_spans'].append({'channel':segment['channel'],'channel_key':segment['channel_key'],
+                        'spans':[{'start':a,'end':b,'type':kind[0] if kind else None} for a,b,*kind in intervals]})
+                    segment['intervals_seconds']=[[a,b] for a,b,*kind in intervals if kind!=['rest']]
                 recordings.append(entry)
         return {'format':'viz-test-good-channels-v3','recordings':recordings}

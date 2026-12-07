@@ -111,7 +111,7 @@ def export_markings(viewer, parent=None, range_overrides=()):
     if result:
         QMessageBox.information(parent, 'All markings exported',
                                 f'{result["recordings"]} recordings exported with comments, sorts, reviews, '
-                                f'channel choices, tremor segments and histories.\n\n'
+                                f'channel choices, EMG spans and histories.\n\n'
                                 f'Share both files:\n{result["path"]}\n\n{result["source"]}\n\n'
                                 'Your collaborator can build this source and choose File → Import markings… '
                                 'with their matching raw_UCSF folder. Existing exports were kept.')

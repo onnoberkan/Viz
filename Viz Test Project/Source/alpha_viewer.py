@@ -7,8 +7,8 @@ import sqlite3
 import sys
 import time
 APP_STARTED = time.perf_counter()
-VERSION = '3.6.1'
-BUILD = '84'
+VERSION = '3.7.0'
+BUILD = '85'
 import numpy as np
 from PySide6.QtCore import Qt, QObject, Signal, QRunnable, QThreadPool, QTimer, QEvent
 from PySide6.QtGui import QColor, QBrush, QIcon, QPixmap, QPainter
@@ -156,7 +156,7 @@ class Viewer(QMainWindow):
         types.addStretch(1);ll.addLayout(types)
         self.only_good=QCheckBox('Only good recordings');self.only_good.setToolTip('Show flagged recordings and patients with at least one matching recording.');self.only_good.toggled.connect(lambda checked:self.recording_filter_changed(self.only_good,checked));ll.addWidget(self.only_good)
         self.only_bad=QCheckBox('Only bad recordings');self.only_bad.setToolTip('Show recordings not marked good, including rejected single-unit sorts.');self.only_bad.toggled.connect(lambda checked:self.recording_filter_changed(self.only_bad,checked));ll.addWidget(self.only_bad)
-        self.show_movement=QCheckBox('Show movement recordings');self.show_movement.setToolTip('Show recordings with saved tremor segments, whether marked good or not. Includes segments outside the current crop.');self.show_movement.toggled.connect(lambda checked:self.recording_filter_changed(self.show_movement,checked));ll.addWidget(self.show_movement)
+        self.show_movement=QCheckBox('Show movement recordings');self.show_movement.setToolTip('Show recordings with saved EMG movement spans (any type but rest), whether marked good or not. Includes segments outside the current crop.');self.show_movement.toggled.connect(lambda checked:self.recording_filter_changed(self.show_movement,checked));ll.addWidget(self.show_movement)
         self.search=QLineEdit(placeholderText='Search patients…',clearButtonEnabled=True);self.search.textChanged.connect(self.filter);ll.addWidget(self.search)
         self.tree=QTreeWidget(headerHidden=True,indentation=12);self.tree.currentItemChanged.connect(self.choose);self.tree.itemExpanded.connect(self.expanded);ll.addWidget(self.tree,1)
         self.sort_total=QLabel('0 patients · 0 sorted neurons');self.sort_total.setObjectName('muted');self.sort_total.setWordWrap(False)
@@ -177,6 +177,8 @@ class Viewer(QMainWindow):
         self.span_editor=SpanEditor(self);self.span_editor.changed.connect(self.refresh_spike_sorts);self.span_editor.changed.connect(self.refresh_sort_progress);self.span_editor.changed.connect(self.span_range_changed);subheader.addWidget(self.span_editor)
         self.spectra_button=QToolButton(text='Spectra');self.spectra_button.setToolTip('Power spectra of this recording\'s inputs over the entire recording, colored by channel quality.')
         self.spectra_button.clicked.connect(self.open_spectra);self.spectra_button.hide();subheader.addWidget(self.spectra_button)
+        self.clinical_button=QToolButton(text='Clinical data');self.clinical_button.setToolTip('Diagnosis, age, disease duration and UPDRS scores for this patient.')
+        self.clinical_button.clicked.connect(self.open_clinical);self.clinical_button.hide();self.clinical_dialog=None;subheader.addWidget(self.clinical_button)
         self.crop_button=QToolButton(text='Crop Data');self.crop_button.clicked.connect(self.open_crop_data)
         self.crop_button.hide();subheader.addWidget(self.crop_button)
         self.channel_button.hide();subheader.addWidget(self.channel_button);rl.addLayout(subheader)
@@ -291,7 +293,7 @@ class Viewer(QMainWindow):
         self.revisions['labels']=self.revisions.get('labels',0)+1
         self.auto_channels=True;self.quality_pending=False;self.channel_quality={};self.labels_pending=False;self.label_error=''
         self.available_channels=[];self.selected_channels=[];self.loaded_by_channel={};self.channels_complete=False;self.channel_error='';self.pending_channel_selection=None;self.channel_preferences=None;self.channel_roles={}
-        self.channel_button.hide();self.channel_menu.clear();self.spectra_button.hide();self.crop_button.hide();self.crop_span=None
+        self.channel_button.hide();self.channel_menu.clear();self.spectra_button.hide();self.crop_button.hide();self.clinical_button.hide();self.crop_span=None
         if self.spectrum_dialog is not None:self.spectrum_dialog.close();self.spectrum_dialog=None
         self.lock_rating();self.rating_lock.hide()
         self.good_recording.blockSignals(True);self.good_recording.setChecked(False);self.good_recording.blockSignals(False);self.good_recording.hide();self.good_saved=False
@@ -494,6 +496,7 @@ class Viewer(QMainWindow):
         self.load_recording_filter(catalog)
         self.revisions['library']=self.revisions.get('library',0)+1
         if not self.clear():return
+        if self.clinical_dialog:self.clinical_dialog.close()
         self.patient=None;self.views=[];self.issues=[];self.title.setText('Choose a patient');self.subtitle.clear();self.subtitle.setToolTip('')
         self.catalog=catalog
         if refresh_progress:self.load_sort_progress()
@@ -519,7 +522,8 @@ class Viewer(QMainWindow):
     def open_patient(self,name):
         if self.crop_dialog and self.crop_dialog.patient!=name:self.crop_dialog.close()
         if not self.clear():return
-        self.patient=name;self.title.setText(self.patient_label(name));self.subtitle.setText('Loading original recordings…');self.subtitle.setToolTip('');self.views=[];self.crop_button.show()
+        self.patient=name;self.title.setText(self.patient_label(name));self.subtitle.setText('Loading original recordings…');self.subtitle.setToolTip('');self.views=[];self.crop_button.show();self.clinical_button.show()
+        if self.clinical_dialog and self.clinical_dialog.isVisible():self.clinical_dialog.show_patient(name)
         self.tree.blockSignals(True)
         for i in range(self.tree.topLevelItemCount()):
             item=self.tree.topLevelItem(i);matches=item.data(0,Qt.UserRole)==('patient',name);item.takeChildren();QTreeWidgetItem(item,['Loading…' if matches else '']);item.setExpanded(matches)
@@ -565,7 +569,7 @@ class Viewer(QMainWindow):
         self.available_channels=list(view.channels)
         self.selected_channels=[c for c in view.channels if saved is None or self.flags.channel_selector(c.key) in saved]
         if not self.auto_channels and saved is not None and saved-{self.flags.channel_selector(c.key) for c in view.channels}:self.pending_channel_selection=saved
-        self.channel_button.show();self.spectra_button.show();self.crop_button.show();self.load_labels();self.update_channel_menu()
+        self.channel_button.show();self.spectra_button.show();self.crop_button.show();self.clinical_button.show();self.load_labels();self.update_channel_menu()
         if self.auto_channels:
             self.trace.setXRange(0,max(view.duration,1e-9),padding=0)
             self.note.setText('Choosing channels once for this patient…');self.load_available_channels()
@@ -649,6 +653,11 @@ class Viewer(QMainWindow):
         self.update_spectra();self.refresh_spike_sorts();self.apply_crop_view()
         if self.crop_dialog is not None and self.crop_dialog.view is not None:
             self.crop_dialog.select_recording(self.crop_dialog.recordings.currentRow())
+    def open_clinical(self):
+        if not self.patient:return
+        from clinical_data import ClinicalDialog
+        if self.clinical_dialog is None:self.clinical_dialog=ClinicalDialog(self)
+        self.clinical_dialog.show_patient(self.patient);self.clinical_dialog.show();self.clinical_dialog.raise_()
     def open_crop_data(self):
         if not self.patient:return
         if self.crop_dialog:
@@ -1142,6 +1151,7 @@ class Viewer(QMainWindow):
     def closeEvent(self,event):
         if not self.save_neuron_note():event.ignore();return
         if self.crop_dialog:self.crop_dialog.close()
+        if self.clinical_dialog:self.clinical_dialog.close()
         for window in list(self.recording_windows.values()):window.close()
         self.cancel_features()
         self.cancel_spike_sorting()
@@ -1301,7 +1311,7 @@ def main():
                         restored_panel=reopened.emg_panels.get(marked_key) if reopened else None
                         restored=bool(restored_panel and expected and
                             len(restored_panel.regions)==len(expected) and
-                            all(np.allclose(region.getRegion(),interval,rtol=0,atol=1e-6)
+                            all(np.allclose(region.getRegion(),interval[:2],rtol=0,atol=1e-6)
                                 for region,interval in zip(restored_panel.regions,expected)))
                         smoke_crop_report['tremors_restored_after_reopen']=restored
                         if not restored:w.error=f'Saved tremor regions were not restored: {smoke_crop_report}'

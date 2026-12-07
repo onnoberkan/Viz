@@ -5,8 +5,9 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 os.environ.setdefault('VIZ_TEST_SUPPORT', '/private/tmp/viz-filter-unused')
@@ -16,7 +17,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'Source'))
 from PySide6.QtWidgets import QApplication
 import library_paths
 from alpha_viewer import Viewer
+from crop_data import CropReview, clipped_intervals
+from clinical_data import summary
+from crop_ui import EmgPanel
 from recording_flags import RecordingFlags
+from recording_spans import RecordingSpan
 from review_sharing import trusted_database
 
 
@@ -105,6 +110,91 @@ class RecordingFilterTests(unittest.TestCase):
         self.viewer.list_patients(self.catalog)
         self.assertEqual(self.viewer.tree.topLevelItemCount(), 0)
         self.assertIn('No movement recordings', self.viewer.note.text())
+
+
+    def test_rest_is_not_movement(self):
+        marks = {'EMG1': [[1, 2, 'rest']], 'EMG2': [[0, 5, 'rest']]}
+        self.connection.execute('UPDATE crop_reviews SET tremors=?', (json.dumps(marks),))
+        self.assertEqual(self.flags.movement_recordings(), {})
+        marks['EMG2'].append([5, 6, 'voluntary'])
+        self.connection.execute('UPDATE crop_reviews SET tremors=? WHERE recording_id=?', (json.dumps(marks), self.keys[5]))
+        self.assertEqual(set(self.flags.movement_recordings()), {self.keys[5]})
+
+    def test_typed_spans_stay_typed_and_never_overlap(self):
+        review = CropReview(tremors={})
+        dialog = SimpleNamespace(review=review, view=SimpleNamespace(duration=100.), message=Mock(), save=lambda: True, locked=True, kind='voluntary',
+                                 selected=None, history=[], select_span=lambda _: None, match_range=lambda *_: None,
+                                 store=SimpleNamespace(effective_crop=lambda *_: RecordingSpan(0., 100.)))
+        channel = SimpleNamespace(name='EMG 1', key=('EMG 1', 1, 1000., 1., 0))
+        key = json.dumps(list(channel.key), ensure_ascii=False, separators=(',', ':'))
+        with patch('crop_ui.channel_identity', return_value=key):
+            review.tremors[key] = start = [[0., 30., 'rest'], [30., 100., 'sustained']]
+            panel = EmgPanel(dialog, channel)
+            for locked in (True, False):
+                dialog.locked = locked
+                panel.refresh()
+                self.assertEqual(panel.box.editing, not locked)
+                # The outer edges stay put; the shared one moves only while unlocked.
+                self.assertEqual([sorted(line.movable for line in r.lines) for r in panel.regions], [[False, not locked]] * 2)
+            panel.drag(40., 50., False)
+            self.assertEqual(review.tremors[key], start)
+            panel.drag(60., 40., True)
+            self.assertEqual(review.tremors[key], [[0., 30., 'rest'], [30., 40., 'sustained'],
+                                                   [40., 60., 'voluntary'], [60., 100., 'sustained']])
+            panel.refresh()
+            panel.mark(55., 70., 'voluntary')
+            self.assertEqual(review.tremors[key][2:], [[40., 70., 'voluntary'], [70., 100., 'sustained']])
+            panel.mark(80., 90., 'erase')
+            self.assertEqual(review.tremors[key][3:], [[70., 80., 'sustained'], [90., 100., 'sustained']])
+            panel.refresh()
+            next(r for r in panel.regions if r.kind == 'rest').setRegion((0., 20.))
+            self.assertEqual(review.tremors[key][:2], [[0., 20., 'rest'], [20., 40., 'sustained']])
+            panel.refresh()
+            # A movement span of the chosen type moves when dragged, and its neighbors close up behind it.
+            panel.drag(50., 45., True)
+            self.assertEqual(review.tremors[key][1:4], [[20., 35., 'sustained'], [35., 65., 'voluntary'], [65., 80., 'sustained']])
+            panel.refresh()
+            panel.drag(50., 25., True)
+            self.assertEqual(review.tremors[key][:3], [[0., 10., 'rest'], [10., 40., 'voluntary'], [40., 80., 'sustained']])
+            self.assertEqual(len(dialog.history), 6)
+            while dialog.history:
+                dialog.history[-1][0].restore(dialog.history.pop()[1])
+            self.assertEqual(review.tremors[key], start)
+            # Rest is under everything: a removed span goes back to it, and only Erase leaves a gap.
+            review.tremors[key] = [[0., 100., 'rest']]
+            panel = EmgPanel(dialog, channel)
+            for start, end, kind in ((40., 50., 'voluntary'), (50., 60., 'tremor')):
+                panel.mark(start, end, kind)
+                panel.refresh()
+            panel.remove(next(r for r in panel.regions if r.kind == 'voluntary'))
+            self.assertEqual(review.tremors[key], [[0., 50., 'rest'], [50., 60., 'tremor'], [60., 100., 'rest']])
+            panel.refresh()
+            panel.remove(next(r for r in panel.regions if r.kind == 'tremor'))
+            self.assertEqual(review.tremors[key], [[0., 100., 'rest']])
+            panel.mark(40., 50., 'erase')
+            self.assertEqual(review.tremors[key], [[0., 40., 'rest'], [50., 100., 'rest']])
+            review.tremors[key] = []
+            panel = EmgPanel(dialog, channel)
+            panel.mark(40., 50., 'tremor')
+            self.assertEqual(review.tremors[key], [[0., 40., 'rest'], [40., 50., 'tremor'], [50., 100., 'rest']])
+            review.tremors[key] = [[1., 2.]]
+            panel = EmgPanel(dialog, channel)
+            panel.save_regions()
+            self.assertEqual(review.tremors[key], [[1., 2.]])
+        self.assertEqual(clipped_intervals([[0, 4, 'rest'], [4, 9, 'tremor'], [1, 5]], RecordingSpan(2., 6.)),
+                         [[2., 4., 'rest'], [4., 6., 'tremor'], [2., 5.]])
+
+    def test_clinical_summary(self):
+        record = dict(database_id='P1', diagnosis='PD', target=None, sex='F', age_at_surgery=60, disease_duration=None, scale='MDS-UPDRS',
+                      exam='3 months before surgery', notes=None,
+                      updrs3_off=dict(total=40, tremor=0, rigidity=10, bradykinesia=20, axial=10))
+        rows = dict(summary(record))
+        self.assertEqual((rows['Target'], rows['Sex'], rows['Disease duration']), ('Not recorded', 'Female', 'Not recorded'))
+        self.assertEqual((rows['MDS-UPDRS-III OFF total'], rows['Tremor'], rows['Exam']), ('40', '0', '3 months before surgery'))
+        record.update(scale=None, updrs3_off=dict.fromkeys(record['updrs3_off']))
+        rows = dict(summary(record))
+        self.assertEqual(rows['UPDRS-III OFF total'], 'Not recorded')
+        self.assertNotIn('Tremor', rows)
 
 
 if __name__ == '__main__':
