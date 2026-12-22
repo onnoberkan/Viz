@@ -300,6 +300,65 @@ class CropNavigationTests(unittest.TestCase):
         self.assertFalse(hasattr(self.dialog.neuron,'processed_curves'))
         self.assertTrue(all(panel.processed_curves for panel in self.dialog.emg_panels.values()))
 
+    @staticmethod
+    def modulated_emg(channel,start,end,*_):
+        x=start+np.arange(int(np.ceil((end-start)*channel.fs)))/channel.fs;x=x[x<end]
+        depth=np.where(x<5,1.,3.)
+        return [dict(x=x,y=1200+(10+depth*np.sin(2*np.pi*5*x))*np.sin(2*np.pi*70*x))]
+
+    def finish_power(self):
+        self.dialog.emg_filter_timer.stop();self.dialog.load_emg(preserve_range=self.dialog.traces_ready)
+        with patch('crop_ui.reader.read_channel',side_effect=self.modulated_emg) as read:
+            self.complete('crop_emg')
+        return read
+
+    def test_power_uses_entire_recording_reference_before_crop_and_keeps_marks(self):
+        from recording_spans import SpanStore,RecordingSpan
+        from emg_processing import process_emg
+        from emg_power import normalize_recording_power
+        d=self.dialog;SpanStore(self.flags).save(d.view,RecordingSpan(1,4));d.select_recording(0);self.complete('crop_emg')
+        marks=CropStore(self.flags).load(d.view).tremors;changes=self.flags.connect().total_changes
+        d.emg_high.setValue(200);d.emg_filter.setChecked(True);d.emg_power.setChecked(True)
+        d.neuron.plot.setXRange(1.5,3.5,padding=0)
+        read=self.finish_power();self.app.processEvents()
+        self.assertTrue(d.emg_power_ready);self.assertTrue(d.emg_power.isEnabled())
+        self.assertEqual(read.call_args.args[1:3],(0.,20.))
+        full,_=process_emg(self.modulated_emg(self.channel,0,20),self.channel.fs,1,200,100,include_power=True)
+        reference,_=normalize_recording_power(full,self.channel.fs)
+        panel=next(iter(d.emg_panels.values()));self.assertEqual(len(panel.power_curves),1)
+        x,power=panel.power_curves[0].getOriginalDataset();mask=(full[0]['x']>=1)&(full[0]['x']<4)
+        np.testing.assert_allclose(power,full[0]['power'][mask],equal_nan=True)
+        self.assertLess(np.nanmedian(power),-.5) # Low-power selected span uses high-power data outside the crop too.
+        self.assertTrue(panel.power_view.isVisible());self.assertTrue(panel.plot.getAxis('right').isVisible())
+        np.testing.assert_allclose(panel.power_view.viewRange()[0],[1.5,3.5])
+        self.assertEqual(panel.power_baseline.value(),0)
+        jobs=list(self.jobs);revision=d.emg_revision;original=power.copy()
+        d.emg_power.setChecked(False)
+        self.assertFalse(panel.power_view.isVisible());self.assertFalse(panel.plot.getAxis('right').isVisible())
+        d.emg_power.setChecked(True)
+        self.assertTrue(panel.power_view.isVisible());self.assertEqual(d.emg_revision,revision)
+        self.assertEqual(self.jobs,jobs);self.assertFalse(d.emg_filter_timer.isActive())
+        np.testing.assert_array_equal(panel.power_curves[0].getOriginalDataset()[1],original)
+        self.assertEqual(CropStore(self.flags).load(d.view).tremors,marks)
+        self.assertEqual(self.flags.connect().total_changes,changes)
+
+    def test_power_preferences_follow_navigation_and_partial_windows_are_not_plotted(self):
+        d=self.dialog;d.emg_high.setValue(200);d.emg_filter.setChecked(True);d.emg_power.setChecked(True)
+        self.finish_power();panel=next(iter(d.emg_panels.values()))
+        x,power=panel.power_curves[0].getOriginalDataset();finite=np.isfinite(power)
+        self.assertTrue(np.isnan(power[x<.5]).all());self.assertTrue(np.isnan(power[x>19.5]).all())
+        self.assertTrue(np.isfinite(power[(x>=.5)&(x<=19.5)]).all())
+        d.emg_filter.setChecked(False);self.assertFalse(panel.power_view.isVisible())
+        self.assertFalse(d.emg_power.isEnabled());self.finish_power()
+        self.assertEqual(panel.power_curves,[])
+        d.emg_filter.setChecked(True);self.finish_power()
+        self.assertTrue(panel.power_view.isVisible())
+        d.next_recording_button.click()
+        with patch('crop_ui.reader.read_channel',side_effect=self.modulated_emg):self.complete('crop_emg')
+        self.assertTrue(d.emg_power.isChecked());self.assertTrue(d.emg_power_ready)
+        self.assertTrue(all(panel.power_curves for panel in d.emg_panels.values()))
+        self.assert_stable()
+
     def finish_psd(self):
         with patch('emg_psd.reader.read_channel',side_effect=self.native_signal):self.complete('emg_psd')
 

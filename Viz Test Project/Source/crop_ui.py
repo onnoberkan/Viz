@@ -18,6 +18,7 @@ from spike_sort_ui import SpikeOverlay
 from spike_sorting import SpikeSortStore, channel_identity
 from unit_acceptance import UnitAcceptanceStore
 from emg_processing import validate_settings, context_seconds, process_emg, trim_pieces, trim_processed
+from emg_power import normalize_recording_power
 
 
 def titled(name,detail):
@@ -89,13 +90,25 @@ class NeuronPanel(TracePanel):
         if pieces and self.saved:self.overlay.show(pieces,self.saved.spike_times,self.channel.fs,self.saved.span)
 
 
+POWER_AXIS_WIDTH=84
+
+
 class EmgPanel(TracePanel):
     """One EMG channel and its saved spans, each with a type."""
     COLORS={'rest':(120,120,120,32),'tremor':(235,104,52,120),'voluntary':(42,120,214,105),'sustained':(27,175,122,110),'erase':(255,255,255,200)}
     def __init__(self, dialog, channel):
         self.box=SpanBox();super().__init__(dialog,channel,self.box)
         self.key=channel_identity(channel);self.regions=[];self.preview=None;self.moving=None
-        self.processed_curves=[];self.raw_pieces=[];self.psd_preview=None
+        self.processed_curves=[];self.raw_pieces=[];self.psd_preview=None;self.power_curves=[]
+        self.power_view=pg.ViewBox(enableMenu=False);self.power_view.setMouseEnabled(x=False,y=False)
+        self.power_view.setAcceptedMouseButtons(Qt.NoButton);self.plot.scene().addItem(self.power_view)
+        self.power_view.setXLink(self.box);self.power_view.setLimits(yMin=-1,minYRange=.2)
+        axis=self.plot.getAxis('right');axis.linkToView(self.power_view);axis.setWidth(POWER_AXIS_WIDTH)
+        axis.setLabel('Rel. power');axis.enableAutoSIPrefix(False);axis.setTextPen('#178F73')
+        self.power_baseline=pg.InfiniteLine(pos=0.,angle=0,pen=pg.mkPen('#178F73',style=Qt.DashLine))
+        self.power_view.addItem(self.power_baseline)
+        self.box.sigResized.connect(self.align_power_view)
+        self.apply_power_visibility();self.align_power_view()
         self.box.dragged.connect(self.drag);self.plot.scene().sigMouseClicked.connect(self.pick)
         for interval in dialog.review.tremors.get(self.key,[]):self.make_region(*interval)
         self.apply_range();self.refresh()
@@ -103,7 +116,20 @@ class EmgPanel(TracePanel):
     def clear_processing(self):
         for curve in self.processed_curves:self.plot.removeItem(curve)
         self.processed_curves=[]
+        for curve in self.power_curves:self.power_view.removeItem(curve)
+        self.power_curves=[]
         for curve in self.curves:curve.setPen(pg.mkPen('#2B303B',width=1))
+
+    def align_power_view(self):
+        self.power_view.setGeometry(self.box.sceneBoundingRect())
+        self.power_view.linkedViewChanged(self.box,self.power_view.XAxis)
+
+    def apply_power_visibility(self):
+        choice=getattr(self.dialog,'emg_power',None);master=getattr(self.dialog,'emg_filter',None)
+        visible=bool(choice and choice.isChecked() and master and master.isChecked())
+        self.plot.showAxis('right',visible);self.power_view.setVisible(visible)
+        for curve in self.power_curves:curve.setVisible(visible)
+        self.align_power_view()
 
     def set_pieces(self,pieces,error=None):
         self.clear_processing();self.raw_pieces=pieces
@@ -125,8 +151,9 @@ class EmgPanel(TracePanel):
         for curve in self.curves:curve.setVisible(not choices or choices['raw'].isChecked())
         for curve in self.processed_curves:
             curve.setVisible(not choices or choices[curve.emg_trace_kind].isChecked())
+        self.apply_power_visibility()
 
-    def set_processing(self,pieces,warnings=()):
+    def set_processing(self,pieces,warnings=(),power_reference=None):
         self.clear_processing()
         colors={'bandpass':'#2878B5','envelope':'#9467BD','rms':'#D55E00'}
         for piece in pieces:
@@ -134,6 +161,13 @@ class EmgPanel(TracePanel):
                 curve=self.plot.plot(piece['x'],piece[name],pen=pg.mkPen(color,width=2 if name=='rms' else 1.2))
                 curve.emg_trace_kind=name
                 curve.setZValue(2 if name=='rms' else 1);self.processed_curves.append(curve)
+            if 'power' in piece:
+                curve=pg.PlotDataItem(piece['x'],piece['power'],connect='finite',pen=pg.mkPen('#178F73',width=2))
+                self.power_view.addItem(curve);self.power_curves.append(curve)
+                curve.setDownsampling(auto=True,method='peak');curve.setClipToView(True)
+        self.plot.getAxis('right').setToolTip('Local 1-second 1–10 Hz Hilbert-envelope power divided by the whole-recording reference, minus 1 (0 = reference).'+
+            (f' Reference: {power_reference:.6g} native amplitude units².' if power_reference is not None else ''))
+        self.power_view.enableAutoRange(axis=pg.ViewBox.YAxis)
         if pieces:
             for curve in self.curves:curve.setPen(pg.mkPen('#9AA0A9',width=1))
         self.apply_trace_visibility()
@@ -317,7 +351,7 @@ class CropDialog(QDialog):
         self.viewer=viewer;self.flags=viewer.flags;self.store=CropStore(self.flags)
         self.patient=viewer.patient;self.views=[];self.pending_patient=None;self.changing_recording=False
         self.view=None;self.review=None;self.channels=[];self.sorted={};self.roles={};self.emg_panels={};self.emg_revision=0;self.locked=True;self.matching=False
-        self.kind='voluntary';self.selected=None;self.history=[];self.traces_ready=False
+        self.kind='voluntary';self.selected=None;self.history=[];self.traces_ready=False;self.emg_power_ready=False
         self.good_saved=False;self.good_filter_changed=False
         self.setWindowTitle(f'Crop Data · {self.patient}')
         self.resize(1180,min(880,viewer.screen().availableGeometry().height()-40))
@@ -390,7 +424,10 @@ class CropDialog(QDialog):
                              (' Enable Filter EMG to calculate this trace.' if name!='raw' else ''))
             self.emg_trace_checks[name]=check;trace_row.addWidget(check)
             check.toggled.connect(self.refresh_emg_visibility)
-        units=QLabel('Same amplitude units');units.setObjectName('muted');trace_row.addWidget(units)
+        self.emg_power=QCheckBox('1–10 Hz power');self.emg_power.setEnabled(False)
+        self.emg_power.setStyleSheet('QCheckBox:enabled { color: #178F73; }')
+        self.emg_power.setToolTip('Centered 1-second Hilbert-envelope PSD integrated from 1 to 10 Hz, divided by the whole-recording reference, minus 1 (0 = reference). Mean removed before each spectrum. Right axis: 0 = reference, +1 = twice reference. No trace within 0.5 s of a run edge or across gaps.')
+        self.emg_power.toggled.connect(self.request_emg_power);trace_row.addWidget(self.emg_power)
         trace_row.addStretch(1);rl.addWidget(self.emg_filter_legend)
         self.emg_filter_status=QLabel();self.emg_filter_status.setWordWrap(True);self.emg_filter_status.hide();rl.addWidget(self.emg_filter_status)
         self.emg_filter_timer=QTimer(self);self.emg_filter_timer.setSingleShot(True);self.emg_filter_timer.setInterval(200)
@@ -408,7 +445,7 @@ class CropDialog(QDialog):
         self.emg_scroll=QScrollArea();self.emg_scroll.setWidgetResizable(True);self.emg_scroll.setFrameShape(QFrame.NoFrame);rl.addWidget(self.emg_scroll,1)
         # Keep the neuron as wide as the EMG traces when their scroll bar appears.
         bar=self.emg_scroll.verticalScrollBar()
-        bar.rangeChanged.connect(lambda low,high:self.neuron.layout().setContentsMargins(0,0,8+(bar.sizeHint().width() if high>low else 0),8))
+        bar.rangeChanged.connect(lambda *_:self.align_neuron_width())
         self.ecog_title=QLabel();self.ecog_title.setWordWrap(True);rl.addWidget(self.ecog_title)
         self.ecog=QListWidget();self.ecog.setFlow(QListView.LeftToRight);self.ecog.setWrapping(True);self.ecog.setResizeMode(QListView.Adjust)
         self.ecog.setSpacing(4);rl.addWidget(self.ecog)
@@ -782,12 +819,23 @@ class CropDialog(QDialog):
         self.emg_trace_checks['raw'].setText('Raw EMG (centered)' if centered else 'Raw EMG')
         for panel in self.emg_panels.values():panel.redraw_raw()
 
+    def align_neuron_width(self):
+        bar=self.emg_scroll.verticalScrollBar()
+        power=POWER_AXIS_WIDTH if self.emg_power.isChecked() and self.emg_filter.isChecked() else 0
+        self.neuron.layout().setContentsMargins(0,0,8+(bar.sizeHint().width() if bar.maximum()>bar.minimum() else 0)+power,8)
+
+    def request_emg_power(self,enabled):
+        self.refresh_emg_visibility()
+        if enabled and not self.emg_power_ready:self.request_emg_processing()
+
     def refresh_emg_visibility(self,*_):
         self.emg_center_raw.setEnabled(self.emg_filter.isChecked() and self.emg_trace_checks['raw'].isChecked())
         for panel in self.emg_panels.values():panel.apply_trace_visibility()
+        self.align_neuron_width()
 
     def request_emg_processing(self,*_):
-        enabled=self.emg_filter.isChecked()
+        enabled=self.emg_filter.isChecked();self.emg_power_ready=False
+        self.emg_power.setEnabled(enabled)
         for box in (self.emg_low,self.emg_high,self.emg_rms_window):box.setEnabled(enabled)
         for name,check in self.emg_trace_checks.items():check.setEnabled(name=='raw' or enabled)
         self.emg_filter_legend.setVisible(bool(self.emg_panels))
@@ -802,7 +850,8 @@ class CropDialog(QDialog):
 
     def load_emg(self,preserve_range=False):
         if self.view is None or self.pending_patient is not None:return
-        self.emg_revision+=1;revision=self.emg_revision
+        self.emg_revision+=1;revision=self.emg_revision;self.emg_power_ready=False
+        power_requested=self.emg_power.isChecked() and self.emg_filter.isChecked()
         settings=None;problem=''
         try:settings=self.processing_settings()
         except ValueError as error:problem=str(error)
@@ -829,29 +878,34 @@ class CropDialog(QDialog):
             result=[]
             for channel,start,end,is_emg in jobs:
                 if cancelled():raise InterruptedError('Recording, range or EMG filter changed')
-                processed=[];warnings=[]
+                processed=[];warnings=[];power_reference=None
                 try:
                     resolved=reader.resolve_channels([channel],cache,cancelled)[0]
                     padding=context_seconds(settings[0],settings[2]) if settings and is_emg else 0.
-                    pieces=reader.read_channel(resolved,max(0.,start-padding),min(view.duration,end+padding),wave_cache)
-                    raw=trim_pieces(pieces,start,end) if padding else pieces
+                    whole=bool(power_requested and settings and is_emg)
+                    pieces=reader.read_channel(resolved,0. if whole else max(0.,start-padding),
+                                               view.duration if whole else min(view.duration,end+padding),wave_cache)
+                    raw=trim_pieces(pieces,start,end) if padding or whole else pieces
                     if settings and is_emg:
                         try:
-                            processed,warnings=process_emg(pieces,channel.fs,*settings,cancelled=cancelled)
+                            processed,warnings=process_emg(pieces,channel.fs,*settings,cancelled=cancelled,include_power=power_requested)
+                            if power_requested:
+                                power_reference,notes=normalize_recording_power(processed,channel.fs,cancelled)
+                                warnings.extend(notes)
                             processed=trim_processed(processed,start,end)
                         except InterruptedError:raise
                         except ValueError as error:warnings=[str(error)]
-                    result.append((raw,None,processed,warnings))
+                    result.append((raw,None,processed,warnings,power_reference))
                 except InterruptedError:raise
-                except (OSError,ValueError,KeyError,TypeError) as error:result.append(([],str(error),[],[]))
+                except (OSError,ValueError,KeyError,TypeError) as error:result.append(([],str(error),[],[],None))
             return result
         def loaded(result):
             if cancelled() or self.view is not view:return
-            for panel,(pieces,error,processed,warnings) in zip(panels,result):
+            for panel,(pieces,error,processed,warnings,power_reference) in zip(panels,result):
                 panel.set_pieces(pieces,error)
-                if isinstance(panel,EmgPanel) and not error:panel.set_processing(processed,warnings)
+                if isinstance(panel,EmgPanel) and not error:panel.set_processing(processed,warnings,power_reference)
             if visible:self.match_range(None,visible)
-            self.traces_ready=True
+            self.traces_ready=True;self.emg_power_ready=bool(power_requested and settings)
         self.viewer.submit('crop_emg',load,loaded)
 
     def export_json(self):

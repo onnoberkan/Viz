@@ -7,8 +7,8 @@ import sqlite3
 import sys
 import time
 APP_STARTED = time.perf_counter()
-VERSION = '3.7.5'
-BUILD = '90'
+VERSION = '3.7.6'
+BUILD = '91'
 import numpy as np
 from PySide6.QtCore import Qt, QObject, Signal, QRunnable, QThreadPool, QTimer, QEvent
 from PySide6.QtGui import QColor, QBrush, QIcon, QPixmap, QPainter
@@ -1180,7 +1180,7 @@ def default_root():
     return Path(__file__).resolve().parents[2]
 
 def main():
-    parser=argparse.ArgumentParser();parser.add_argument('--root',type=Path);parser.add_argument('--smoke-test',type=Path);parser.add_argument('--smoke-patient');parser.add_argument('--smoke-channel',action='append',default=[]);parser.add_argument('--smoke-enlarge',action='store_true',help='Verify double-click inspection of a non-electrode trace');parser.add_argument('--smoke-enlarge-channel',help='Channel name fragment for double-click verification');parser.add_argument('--smoke-notes',action='store_true',help='Verify note save and reload in the configured support database');parser.add_argument('--smoke-crop',action='store_true',help='Verify crop review and JSON export in an isolated support folder');parser.add_argument('--smoke-emg-psd',action='store_true',help='Verify EMG PSD comparisons across recordings in isolated support');parser.add_argument('--smoke-emg-filter',action='store_true',help='Verify EMG processing overlays in an isolated support folder');parser.add_argument('--smoke-sort',action='store_true',help='Apply one default sort to a smoke-test library');parser.add_argument('--smoke-features',action='store_true',help='Calculate features of the saved neuron in a smoke-test library');parser.add_argument('--smoke-feature-plot',choices=[m[0] for m in METRICS]);parser.add_argument('--smoke-spectra',action='store_true',help='Open Spectra and save its image');parser.add_argument('--smoke-notch',action='store_true',help='Verify the 60 Hz notch changes a sample spectrum');parser.add_argument('--smoke-spectra-interaction',action='store_true',help='Verify zoom preservation, curve click selection and channel summary');parser.add_argument('--smoke-shift-zoom',action='store_true',help='Verify Shift-wheel changes only x on all three plot types');parser.add_argument('--startup-test',type=Path);parser.add_argument('--launch-start-seconds',type=float);args=parser.parse_args()
+    parser=argparse.ArgumentParser();parser.add_argument('--root',type=Path);parser.add_argument('--smoke-test',type=Path);parser.add_argument('--smoke-patient');parser.add_argument('--smoke-channel',action='append',default=[]);parser.add_argument('--smoke-enlarge',action='store_true',help='Verify double-click inspection of a non-electrode trace');parser.add_argument('--smoke-enlarge-channel',help='Channel name fragment for double-click verification');parser.add_argument('--smoke-notes',action='store_true',help='Verify note save and reload in the configured support database');parser.add_argument('--smoke-crop',action='store_true',help='Verify crop review and JSON export in an isolated support folder');parser.add_argument('--smoke-emg-power',action='store_true',help='Verify native-time normalized EMG band power in isolated support');parser.add_argument('--smoke-emg-psd',action='store_true',help='Verify EMG PSD comparisons across recordings in isolated support');parser.add_argument('--smoke-emg-filter',action='store_true',help='Verify EMG processing overlays in an isolated support folder');parser.add_argument('--smoke-sort',action='store_true',help='Apply one default sort to a smoke-test library');parser.add_argument('--smoke-features',action='store_true',help='Calculate features of the saved neuron in a smoke-test library');parser.add_argument('--smoke-feature-plot',choices=[m[0] for m in METRICS]);parser.add_argument('--smoke-spectra',action='store_true',help='Open Spectra and save its image');parser.add_argument('--smoke-notch',action='store_true',help='Verify the 60 Hz notch changes a sample spectrum');parser.add_argument('--smoke-spectra-interaction',action='store_true',help='Verify zoom preservation, curve click selection and channel summary');parser.add_argument('--smoke-shift-zoom',action='store_true',help='Verify Shift-wheel changes only x on all three plot types');parser.add_argument('--startup-test',type=Path);parser.add_argument('--launch-start-seconds',type=float);args=parser.parse_args()
     imports_ready=time.perf_counter()
     app=QApplication(sys.argv[:1]);theme.apply(app)
     application_ready=time.perf_counter()
@@ -1214,9 +1214,9 @@ def main():
         startup_timer=QTimer(app,interval=10);startup_timer.timeout.connect(startup_check);startup_timer.start()
         QTimer.singleShot(60000,lambda:app.exit(2))
     if args.smoke_test:
-        smoke_channels_applied=False;smoke_sort_applied=False;smoke_enlarge_report=None;smoke_notes_report=None;smoke_notch_report=None;smoke_spectra_report=None;smoke_shift_report=None;smoke_crop_report=None;smoke_crop_stage=0;smoke_emg_stage=0;smoke_emg_report=None;smoke_psd_stage=0;smoke_psd_report=None
+        smoke_channels_applied=False;smoke_sort_applied=False;smoke_enlarge_report=None;smoke_notes_report=None;smoke_notch_report=None;smoke_spectra_report=None;smoke_shift_report=None;smoke_crop_report=None;smoke_crop_stage=0;smoke_emg_stage=0;smoke_emg_report=None;smoke_psd_stage=0;smoke_psd_report=None;smoke_power_stage=0;smoke_power_report=None
         def check():
-            nonlocal smoke_channels_applied,smoke_sort_applied,smoke_enlarge_report,smoke_notes_report,smoke_notch_report,smoke_spectra_report,smoke_shift_report,smoke_crop_report,smoke_crop_stage,smoke_emg_stage,smoke_emg_report,smoke_psd_stage,smoke_psd_report
+            nonlocal smoke_channels_applied,smoke_sort_applied,smoke_enlarge_report,smoke_notes_report,smoke_notch_report,smoke_spectra_report,smoke_shift_report,smoke_crop_report,smoke_crop_stage,smoke_emg_stage,smoke_emg_report,smoke_psd_stage,smoke_psd_report,smoke_power_stage,smoke_power_report
             if w.catalog and not w.patient:
                 name=next((p for p in w.catalog if args.smoke_patient and p.startswith(args.smoke_patient)),next(iter(w.catalog)));w.open_patient(name);return
             if not w.ready and not w.error:return
@@ -1276,6 +1276,39 @@ def main():
                         smoke_emg_report['raw_only_restored']=all(panel.curves and not panel.processed_curves for panel in panels)
                         if not smoke_emg_report['raw_only_restored']:w.error='EMG overlays remained after unchecking Filter EMG'
                         smoke_emg_stage=3;dialog.close()
+            if args.smoke_emg_power and smoke_power_stage<2 and not w.error:
+                if smoke_power_stage==0:
+                    w.open_crop_data();dialog=w.crop_dialog
+                    if dialog is None or not dialog.emg_panels:w.error='No EMG channels for power verification'
+                    elif not dialog.traces_ready:return
+                    else:
+                        dialog.emg_filter.setChecked(True);dialog.emg_power.setChecked(True)
+                        smoke_power_stage=1;return
+                else:
+                    dialog=w.crop_dialog;panels=list(dialog.emg_panels.values())
+                    if dialog.emg_filter_timer.isActive() or not dialog.emg_power_ready:return
+                    rows=[]
+                    for panel in panels:
+                        arrays=[curve.getOriginalDataset() for curve in panel.power_curves]
+                        finite=[(x[np.isfinite(y)],y[np.isfinite(y)]) for x,y in arrays]
+                        rows.append({'channel':panel.channel.name,'power_curves':len(arrays),
+                            'finite_samples':sum(len(y) for x,y in finite),
+                            'within_recording_edges':all(np.all((x>=.5-1e-9)&(x<=dialog.view.duration-.5+1e-9)) for x,y in finite),
+                            'normalized_at_least_minus_one':all(np.all(y>=-1-1e-10) for x,y in finite),
+                            'independent_visible_scale':panel.power_view.isVisible() and panel.plot.getAxis('right').isVisible(),
+                            'reference':panel.plot.getAxis('right').toolTip()})
+                    revision=dialog.emg_revision
+                    dialog.grab().save(str(args.smoke_test.with_name(args.smoke_test.stem+'-emg-power.png')))
+                    dialog.emg_power.setChecked(False);hidden=all(not p.power_view.isVisible() for p in panels)
+                    dialog.emg_power.setChecked(True)
+                    instant=bool(hidden and dialog.emg_revision==revision and not dialog.emg_filter_timer.isActive() and
+                                 all(p.power_view.isVisible() for p in panels))
+                    smoke_power_report={'band_hz':[1,10],'window_seconds':1,'normalization':'local / whole-recording reference - 1',
+                        'instant_visibility_toggle':instant,'channels':rows}
+                    if not (instant and rows and all(row['finite_samples'] and row['within_recording_edges'] and
+                            row['normalized_at_least_minus_one'] and row['independent_visible_scale'] for row in rows)):
+                        w.error=f'EMG power verification failed: {smoke_power_report}'
+                    smoke_power_stage=2;dialog.close()
             if args.smoke_emg_psd and smoke_psd_stage<3 and not w.error:
                 if smoke_psd_stage==0:
                     w.open_crop_data();dialog=w.crop_dialog
@@ -1609,6 +1642,7 @@ def main():
             report.update(sorting_total=w.sort_total.text(),sorted_recordings=len(w.sort_progress),patient_rows=[w.tree.topLevelItem(i).text(0) for i in range(w.tree.topLevelItemCount())],sorted_channels=len(w.spike_results),sorted_spikes=sum(len(r.spike_times) for r in w.spike_results.values()),all_detected_spikes=sum(len(r.times) for r in w.spike_results.values()),enlarged_recording=smoke_enlarge_report,neuron_notes=smoke_notes_report,notch=smoke_notch_report,spectra_interaction=smoke_spectra_report,shift_zoom=smoke_shift_report,crop_review=smoke_crop_report)
             report['emg_processing']=smoke_emg_report
             report['emg_psd']=smoke_psd_report
+            report['emg_band_power']=smoke_power_report
             report['feature_button_enabled']=w.feature_button.isEnabled()
             report['hemisphere']=hemispheres.export_fields(w.recording_hemisphere(w.view)) if w.view else None
             parent=next((w.tree.topLevelItem(i) for i in range(w.tree.topLevelItemCount()) if w.tree.topLevelItem(i).data(0,Qt.UserRole)==('patient',w.patient)),None)
