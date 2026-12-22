@@ -8,7 +8,7 @@ import pyqtgraph as pg
 from PySide6.QtCore import Qt, QEvent, Signal, QTimer
 from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout,
-    QLabel, QListView, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QSpinBox, QDoubleSpinBox, QSplitter, QVBoxLayout, QWidget, QScrollArea, QLayout)
+    QLabel, QListView, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QSpinBox, QDoubleSpinBox, QSplitter, QVBoxLayout, QWidget, QScrollArea, QLayout, QSizePolicy)
 
 import alpha_reader as reader
 from crop_data import CropStore, SPAN_TYPES, use_selected_cluster
@@ -18,7 +18,7 @@ from spike_sort_ui import SpikeOverlay
 from spike_sorting import SpikeSortStore, channel_identity
 from unit_acceptance import UnitAcceptanceStore
 from emg_processing import validate_settings, context_seconds, process_emg, trim_pieces, trim_processed
-from emg_power import normalize_recording_power
+from emg_power import normalize_recording_power, validate_power_band
 
 
 def titled(name,detail):
@@ -91,6 +91,40 @@ class NeuronPanel(TracePanel):
 
 
 POWER_AXIS_WIDTH=84
+EMG_DEFAULT_HEIGHT=220
+EMG_MIN_HEIGHT=100
+EMG_MAX_HEIGHT=1200
+
+
+class EmgHeightGrip(QWidget):
+    """A separate resize strip, outside the trace's annotation and PSD selection area."""
+    def __init__(self,panel):
+        super().__init__(panel);self.panel=panel;self.origin=None;self.hover=False
+        self.setFixedHeight(12);self.setCursor(Qt.SplitVCursor)
+        self.setToolTip('Drag up or down to resize this EMG plot. Double-click to restore its default height.')
+
+    def paintEvent(self,event):
+        painter=QPainter(self);color=QColor('#4A6FA5' if self.hover or self.origin is not None else '#CDD1D9')
+        painter.setPen(color);middle=self.width()//2
+        for y in (4,7):painter.drawLine(middle-16,y,middle+16,y)
+
+    def enterEvent(self,event):self.hover=True;self.update()
+    def leaveEvent(self,event):self.hover=False;self.update()
+
+    def mousePressEvent(self,event):
+        if event.button()==Qt.LeftButton:
+            self.origin=(event.globalPosition().y(),self.panel.plot.height());self.update();event.accept()
+
+    def mouseMoveEvent(self,event):
+        if self.origin is not None:
+            self.panel.set_plot_height(self.origin[1]+event.globalPosition().y()-self.origin[0]);event.accept()
+
+    def mouseReleaseEvent(self,event):
+        if event.button()==Qt.LeftButton:self.origin=None;self.update();event.accept()
+
+    def mouseDoubleClickEvent(self,event):
+        if event.button()==Qt.LeftButton:
+            self.origin=None;self.panel.set_plot_height(None);self.update();event.accept()
 
 
 class EmgPanel(TracePanel):
@@ -98,20 +132,33 @@ class EmgPanel(TracePanel):
     COLORS={'rest':(120,120,120,32),'tremor':(235,104,52,120),'voluntary':(42,120,214,105),'sustained':(27,175,122,110),'erase':(255,255,255,200)}
     def __init__(self, dialog, channel):
         self.box=SpanBox();super().__init__(dialog,channel,self.box)
+        if not hasattr(dialog,'emg_plot_heights'):dialog.emg_plot_heights={}
+        self.setSizePolicy(QSizePolicy.Expanding,QSizePolicy.Fixed)
+        self.plot.setFixedHeight(dialog.emg_plot_heights.get(channel.name,EMG_DEFAULT_HEIGHT))
+        self.height_grip=EmgHeightGrip(self);self.layout().insertWidget(self.layout().indexOf(self.plot)+1,self.height_grip)
         self.key=channel_identity(channel);self.regions=[];self.preview=None;self.moving=None
         self.processed_curves=[];self.raw_pieces=[];self.psd_preview=None;self.power_curves=[]
         self.power_view=pg.ViewBox(enableMenu=False);self.power_view.setMouseEnabled(x=False,y=False)
         self.power_view.setAcceptedMouseButtons(Qt.NoButton);self.plot.scene().addItem(self.power_view)
-        self.power_view.setXLink(self.box);self.power_view.setLimits(yMin=-1,minYRange=.2)
+        self.power_view.enableAutoRange(x=False);self.power_view.setLimits(yMin=-1,minYRange=.2)
         axis=self.plot.getAxis('right');axis.linkToView(self.power_view);axis.setWidth(POWER_AXIS_WIDTH)
         axis.setLabel('Rel. power');axis.enableAutoSIPrefix(False);axis.setTextPen('#178F73')
         self.power_baseline=pg.InfiniteLine(pos=0.,angle=0,pen=pg.mkPen('#178F73',style=Qt.DashLine))
         self.power_view.addItem(self.power_baseline)
         self.box.sigResized.connect(self.align_power_view)
+        self.box.sigXRangeChanged.connect(self.align_power_range)
         self.apply_power_visibility();self.align_power_view()
         self.box.dragged.connect(self.drag);self.plot.scene().sigMouseClicked.connect(self.pick)
         for interval in dialog.review.tremors.get(self.key,[]):self.make_region(*interval)
         self.apply_range();self.refresh()
+
+    def set_plot_height(self,height):
+        if height is None:
+            self.dialog.emg_plot_heights.pop(self.channel.name,None);height=EMG_DEFAULT_HEIGHT
+        else:
+            height=max(EMG_MIN_HEIGHT,min(EMG_MAX_HEIGHT,round(height)))
+            self.dialog.emg_plot_heights[self.channel.name]=height
+        self.plot.setFixedHeight(height);self.updateGeometry()
 
     def clear_processing(self):
         for curve in self.processed_curves:self.plot.removeItem(curve)
@@ -122,7 +169,10 @@ class EmgPanel(TracePanel):
 
     def align_power_view(self):
         self.power_view.setGeometry(self.box.sceneBoundingRect())
-        self.power_view.linkedViewChanged(self.box,self.power_view.XAxis)
+        self.align_power_range()
+
+    def align_power_range(self,*_):
+        self.power_view.setXRange(*self.box.viewRange()[0],padding=0)
 
     def apply_power_visibility(self):
         choice=getattr(self.dialog,'emg_power',None);master=getattr(self.dialog,'emg_filter',None)
@@ -153,7 +203,7 @@ class EmgPanel(TracePanel):
             curve.setVisible(not choices or choices[curve.emg_trace_kind].isChecked())
         self.apply_power_visibility()
 
-    def set_processing(self,pieces,warnings=(),power_reference=None):
+    def set_processing(self,pieces,warnings=(),power_reference=None,power_band=(1.,10.)):
         self.clear_processing()
         colors={'bandpass':'#2878B5','envelope':'#9467BD','rms':'#D55E00'}
         for piece in pieces:
@@ -165,7 +215,7 @@ class EmgPanel(TracePanel):
                 curve=pg.PlotDataItem(piece['x'],piece['power'],connect='finite',pen=pg.mkPen('#178F73',width=2))
                 self.power_view.addItem(curve);self.power_curves.append(curve)
                 curve.setDownsampling(auto=True,method='peak');curve.setClipToView(True)
-        self.plot.getAxis('right').setToolTip('Local 1-second 1–10 Hz Hilbert-envelope power divided by the whole-recording reference, minus 1 (0 = reference).'+
+        self.plot.getAxis('right').setToolTip(f'Local 1-second {power_band[0]:g}–{power_band[1]:g} Hz Hilbert-envelope power divided by the whole-recording reference, minus 1 (0 = reference).'+
             (f' Reference: {power_reference:.6g} native amplitude units².' if power_reference is not None else ''))
         self.power_view.enableAutoRange(axis=pg.ViewBox.YAxis)
         if pieces:
@@ -424,10 +474,17 @@ class CropDialog(QDialog):
                              (' Enable Filter EMG to calculate this trace.' if name!='raw' else ''))
             self.emg_trace_checks[name]=check;trace_row.addWidget(check)
             check.toggled.connect(self.refresh_emg_visibility)
-        self.emg_power=QCheckBox('1–10 Hz power');self.emg_power.setEnabled(False)
+        self.emg_power=QCheckBox('Power');self.emg_power.setEnabled(False)
         self.emg_power.setStyleSheet('QCheckBox:enabled { color: #178F73; }')
-        self.emg_power.setToolTip('Centered 1-second Hilbert-envelope PSD integrated from 1 to 10 Hz, divided by the whole-recording reference, minus 1 (0 = reference). Mean removed before each spectrum. Right axis: 0 = reference, +1 = twice reference. No trace within 0.5 s of a run edge or across gaps.')
+        self.emg_power.setToolTip('Centered 1-second Hilbert-envelope PSD integrated over the selected power frequency range, divided by the whole-recording reference, minus 1 (0 = reference). Mean removed before each spectrum. Right axis: 0 = reference, +1 = twice reference. No trace within 0.5 s of a run edge or across gaps.')
         self.emg_power.toggled.connect(self.request_emg_power);trace_row.addWidget(self.emg_power)
+        self.emg_power_low=QDoubleSpinBox();self.emg_power_high=QDoubleSpinBox()
+        for box,value,label in ((self.emg_power_low,1.,'Lower'),(self.emg_power_high,10.,'Upper')):
+            box.setRange(0.,100000.);box.setDecimals(2);box.setValue(value);box.setSuffix(' Hz')
+            box.setMinimumWidth(78);box.setMaximumWidth(95);box.setKeyboardTracking(False);box.setEnabled(False)
+            box.setToolTip(f'{label} frequency for the power trace and its whole-recording reference. Separate from the EMG bandpass filter. Mean removed before each PSD; the window stays 1 second.')
+            box.valueChanged.connect(self.power_band_changed);trace_row.addWidget(box)
+        trace_row.insertWidget(trace_row.indexOf(self.emg_power_high),QLabel('to'))
         trace_row.addStretch(1);rl.addWidget(self.emg_filter_legend)
         self.emg_filter_status=QLabel();self.emg_filter_status.setWordWrap(True);self.emg_filter_status.hide();rl.addWidget(self.emg_filter_status)
         self.emg_filter_timer=QTimer(self);self.emg_filter_timer.setSingleShot(True);self.emg_filter_timer.setInterval(200)
@@ -718,7 +775,7 @@ class CropDialog(QDialog):
         page=QWidget();layout=QVBoxLayout(page);layout.setSizeConstraint(QLayout.SetMinimumSize)
         for channel in self.channels:
             if role_for(channel,self.roles)!='EMG':continue
-            panel=EmgPanel(self,channel);self.emg_panels[panel.key]=panel;layout.addWidget(panel,10)
+            panel=EmgPanel(self,channel);self.emg_panels[panel.key]=panel;layout.addWidget(panel)
         if self.emg_panels:panel.plot.setLabel('bottom','Time (s)')
         else:layout.addWidget(QLabel('No EMG in this recording.'))
         layout.addStretch(1);layout.setContentsMargins(0,0,8,0)
@@ -828,6 +885,10 @@ class CropDialog(QDialog):
         self.refresh_emg_visibility()
         if enabled and not self.emg_power_ready:self.request_emg_processing()
 
+    def power_band_changed(self,*_):
+        self.emg_power_ready=False
+        if self.emg_filter.isChecked() and self.emg_power.isChecked():self.request_emg_processing()
+
     def refresh_emg_visibility(self,*_):
         self.emg_center_raw.setEnabled(self.emg_filter.isChecked() and self.emg_trace_checks['raw'].isChecked())
         for panel in self.emg_panels.values():panel.apply_trace_visibility()
@@ -836,7 +897,7 @@ class CropDialog(QDialog):
     def request_emg_processing(self,*_):
         enabled=self.emg_filter.isChecked();self.emg_power_ready=False
         self.emg_power.setEnabled(enabled)
-        for box in (self.emg_low,self.emg_high,self.emg_rms_window):box.setEnabled(enabled)
+        for box in (self.emg_low,self.emg_high,self.emg_rms_window,self.emg_power_low,self.emg_power_high):box.setEnabled(enabled)
         for name,check in self.emg_trace_checks.items():check.setEnabled(name=='raw' or enabled)
         self.emg_filter_legend.setVisible(bool(self.emg_panels))
         self.refresh_emg_visibility()
@@ -855,6 +916,11 @@ class CropDialog(QDialog):
         settings=None;problem=''
         try:settings=self.processing_settings()
         except ValueError as error:problem=str(error)
+        power_band=(self.emg_power_low.value(),self.emg_power_high.value())
+        if power_requested:
+            try:validate_power_band(*power_band)
+            except ValueError as error:
+                power_requested=False;problem=' '.join(filter(None,(problem,str(error))))
         if not self.emg_panels:settings=None;problem=''
         self.emg_filter_status.setText(problem);self.emg_filter_status.setVisible(bool(problem))
         panels=list(self.emg_panels.values())
@@ -888,7 +954,7 @@ class CropDialog(QDialog):
                     raw=trim_pieces(pieces,start,end) if padding or whole else pieces
                     if settings and is_emg:
                         try:
-                            processed,warnings=process_emg(pieces,channel.fs,*settings,cancelled=cancelled,include_power=power_requested)
+                            processed,warnings=process_emg(pieces,channel.fs,*settings,cancelled=cancelled,include_power=power_requested,power_band=power_band)
                             if power_requested:
                                 power_reference,notes=normalize_recording_power(processed,channel.fs,cancelled)
                                 warnings.extend(notes)
@@ -903,9 +969,9 @@ class CropDialog(QDialog):
             if cancelled() or self.view is not view:return
             for panel,(pieces,error,processed,warnings,power_reference) in zip(panels,result):
                 panel.set_pieces(pieces,error)
-                if isinstance(panel,EmgPanel) and not error:panel.set_processing(processed,warnings,power_reference)
+                if isinstance(panel,EmgPanel) and not error:panel.set_processing(processed,warnings,power_reference,power_band)
             if visible:self.match_range(None,visible)
-            self.traces_ready=True;self.emg_power_ready=bool(power_requested and settings)
+            self.traces_ready=True;self.emg_power_ready=bool(power_requested and settings and power_band==(self.emg_power_low.value(),self.emg_power_high.value()))
         self.viewer.submit('crop_emg',load,loaded)
 
     def export_json(self):

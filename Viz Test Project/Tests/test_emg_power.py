@@ -9,8 +9,8 @@ from emg_power import envelope_band_power,normalize_recording_power,band_weights
 from emg_processing import process_emg,trim_processed
 
 
-def integrate(f,power):
-    nodes=np.r_[1.,f[(f>1)&(f<10)],10.]
+def integrate(f,power,low=1.,high=10.):
+    nodes=np.r_[low,f[(f>low)&(f<high)],high]
     values=np.interp(nodes,f,power)
     return float(np.trapezoid(values,nodes))
 
@@ -31,6 +31,29 @@ class EmgPowerTests(unittest.TestCase):
                     window='hann',detrend='constant',scaling='density')
                 self.assertAlmostEqual(power[center],integrate(f,density),places=9)
             np.testing.assert_array_equal(envelope,original)
+
+    def test_adjustable_ranges_match_periodograms_including_fractional_edges(self):
+        fs=1000.;x=np.arange(4000)/fs
+        y=10+3*np.sin(2*np.pi*5*x)+2*np.sin(2*np.pi*20*x)
+        for low,high in ((3.,7.),(18.,22.),(3.25,7.75),(0.,8.)):
+            result=envelope_band_power(x,y,fs,low=low,high=high)
+            f,density=periodogram(y[1500:2500],fs=fs,window='hann',detrend='constant',scaling='density')
+            self.assertAlmostEqual(result[2000],integrate(f,density,low,high),places=10)
+            pieces=[dict(x=x,envelope=y,power=result.copy())]
+            reference,_=normalize_recording_power(pieces,fs)
+            self.assertAlmostEqual(reference,integrate(f,density,low,high),places=10)
+            self.assertAlmostEqual(float(np.nanmean(pieces[0]['power'])),0.,places=12)
+        self.assertAlmostEqual(envelope_band_power(x,y,fs,low=3,high=7)[2000],4.5,places=10)
+        self.assertAlmostEqual(envelope_band_power(x,y,fs,low=18,high=22)[2000],2.,places=10)
+
+    def test_bad_power_limits_do_not_remove_other_processed_stages(self):
+        fs=1000.;x=np.arange(3000)/fs;y=(5+np.sin(2*np.pi*5*x))*np.sin(2*np.pi*100*x)
+        for limits in ((10,1),(-1,10),(1,float('nan')),(1,600)):
+            with self.assertRaises(ValueError):envelope_band_power(x,y,fs,low=limits[0],high=limits[1])
+        result,warnings=process_emg([dict(x=x,y=y)],fs,20,300,100,include_power=True,power_band=(1,600))
+        self.assertTrue(warnings);self.assertEqual(len(result),1)
+        self.assertTrue(np.isnan(result[0]['power']).all())
+        for stage in ('bandpass','envelope','rms'):self.assertTrue(np.isfinite(result[0][stage]).all())
 
     def test_only_one_to_ten_hz_fluctuations_contribute_and_dc_is_removed(self):
         fs=1000.;x=np.arange(5000)/fs

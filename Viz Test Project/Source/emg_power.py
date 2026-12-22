@@ -1,13 +1,20 @@
-"""A centered one-second 1–10 Hz Hilbert-envelope power trace at native times."""
+"""A centered one-second Hilbert-envelope power trace in an adjustable frequency band."""
 import math
 import numpy as np
 from scipy.signal import get_window, oaconvolve
 
 
+def validate_power_band(low, high):
+    if not all(math.isfinite(value) for value in (low,high)) or not 0<=low<high:
+        raise ValueError('Power range must have finite frequencies with 0 ≤ low < high.')
+
+
 def band_weights(fs, size, low=1., high=10.):
     """Trapezoidal integration of linearly interpolated one-sided PSD from low to high."""
+    validate_power_band(low,high)
     frequencies=np.fft.rfftfreq(size,1/fs)
-    if not 0<=low<high<=frequencies[-1]:raise ValueError('Sampling rate is too low for 1–10 Hz power.')
+    if high>frequencies[-1]:
+        raise ValueError(f'Power upper frequency must be at most {frequencies[-1]:g} Hz for this channel (sampling rate {fs:g} Hz).')
     nodes=np.r_[low,frequencies[(frequencies>low)&(frequencies<high)],high]
     widths=np.diff(nodes)/2;areas=np.r_[widths,0.]+np.r_[0.,widths]
     weights=np.zeros(len(frequencies))
@@ -18,8 +25,8 @@ def band_weights(fs, size, low=1., high=10.):
     return weights
 
 
-def envelope_band_power(x, envelope, fs, cancelled=lambda:False):
-    """Native-sample sliding Hann periodograms, integrated over exactly 1–10 Hz.
+def envelope_band_power(x, envelope, fs, cancelled=lambda:False, low=1., high=10.):
+    """Native-sample sliding Hann periodograms, integrated over exactly low–high Hz.
 
     Equivalent to scipy.signal.periodogram(window, fs, window='hann',
     detrend='constant', scaling='density') for every centered one-second window.
@@ -31,7 +38,7 @@ def envelope_band_power(x, envelope, fs, cancelled=lambda:False):
     if not math.isfinite(fs) or fs<=0:raise ValueError('Invalid EMG sampling rate.')
     if x.ndim!=1 or x.shape!=envelope.shape or not np.isfinite(envelope).all():
         raise ValueError('Power requires matching, finite, one-dimensional samples.')
-    size=max(4,round(fs));weights=band_weights(fs,size)
+    size=max(4,round(fs));weights=band_weights(fs,size,low,high)
     result=np.full(len(x),np.nan)
     if len(x)<size:return result
     taper=get_window('hann',size,fftbins=True);normalizer=fs*np.sum(taper*taper)
@@ -71,7 +78,7 @@ def normalize_recording_power(pieces, fs, cancelled=lambda:False):
     reference=total/count if count else 0.
     warnings=[]
     if not math.isfinite(reference) or reference<=(100*np.finfo(float).eps*max(peak,1.))**2:
-        warnings.append('Whole-recording 1–10 Hz envelope power is zero, negligible or unavailable; normalized power cannot be shown.')
+        warnings.append('Whole-recording envelope power in the selected frequency range is zero, negligible or unavailable; normalized power cannot be shown.')
         for piece in pieces:piece['power'][:]=np.nan
         return None,warnings
     for piece in pieces:piece['power']=piece['power']/reference-1.

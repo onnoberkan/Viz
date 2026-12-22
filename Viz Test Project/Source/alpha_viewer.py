@@ -7,8 +7,8 @@ import sqlite3
 import sys
 import time
 APP_STARTED = time.perf_counter()
-VERSION = '3.7.6'
-BUILD = '91'
+VERSION = '3.7.8'
+BUILD = '93'
 import numpy as np
 from PySide6.QtCore import Qt, QObject, Signal, QRunnable, QThreadPool, QTimer, QEvent
 from PySide6.QtGui import QColor, QBrush, QIcon, QPixmap, QPainter
@@ -1282,6 +1282,7 @@ def main():
                     if dialog is None or not dialog.emg_panels:w.error='No EMG channels for power verification'
                     elif not dialog.traces_ready:return
                     else:
+                        dialog.emg_power_low.setValue(3.);dialog.emg_power_high.setValue(8.)
                         dialog.emg_filter.setChecked(True);dialog.emg_power.setChecked(True)
                         smoke_power_stage=1;return
                 else:
@@ -1297,15 +1298,28 @@ def main():
                             'normalized_at_least_minus_one':all(np.all(y>=-1-1e-10) for x,y in finite),
                             'independent_visible_scale':panel.power_view.isVisible() and panel.plot.getAxis('right').isVisible(),
                             'reference':panel.plot.getAxis('right').toolTip()})
+                    from PySide6.QtCore import QPointF,QPoint
+                    from PySide6.QtGui import QMouseEvent
+                    heights=[panel.plot.height() for panel in panels]
+                    grip=panels[0].height_grip;start=grip.mapToGlobal(grip.rect().center());end=start+QPoint(0,100)
+                    height_revision=dialog.emg_revision
+                    for kind,pos,button,buttons in ((QEvent.MouseButtonPress,start,Qt.LeftButton,Qt.LeftButton),
+                            (QEvent.MouseMove,end,Qt.NoButton,Qt.LeftButton),(QEvent.MouseButtonRelease,end,Qt.LeftButton,Qt.NoButton)):
+                        app.sendEvent(grip,QMouseEvent(kind,QPointF(grip.mapFromGlobal(pos)),QPointF(pos),button,buttons,Qt.NoModifier))
+                    app.processEvents()
+                    resized=[panel.plot.height() for panel in panels]
+                    height_ok=bool(all(height==220 for height in heights) and resized[0]==320 and resized[1:]==heights[1:] and
+                        height_revision==dialog.emg_revision and panels[0].power_view.geometry()==panels[0].box.sceneBoundingRect() and
+                        np.allclose(panels[0].power_view.viewRange()[0],panels[0].box.viewRange()[0]))
                     revision=dialog.emg_revision
                     dialog.grab().save(str(args.smoke_test.with_name(args.smoke_test.stem+'-emg-power.png')))
                     dialog.emg_power.setChecked(False);hidden=all(not p.power_view.isVisible() for p in panels)
                     dialog.emg_power.setChecked(True)
                     instant=bool(hidden and dialog.emg_revision==revision and not dialog.emg_filter_timer.isActive() and
                                  all(p.power_view.isVisible() for p in panels))
-                    smoke_power_report={'band_hz':[1,10],'window_seconds':1,'normalization':'local / whole-recording reference - 1',
-                        'instant_visibility_toggle':instant,'channels':rows}
-                    if not (instant and rows and all(row['finite_samples'] and row['within_recording_edges'] and
+                    smoke_power_report={'band_hz':[dialog.emg_power_low.value(),dialog.emg_power_high.value()],'window_seconds':1,'normalization':'local / whole-recording reference - 1',
+                        'instant_visibility_toggle':instant,'channels':rows,'height_resize':{'before':heights,'after':resized,'passed':height_ok}}
+                    if not (instant and height_ok and rows and all(row['finite_samples'] and row['within_recording_edges'] and
                             row['normalized_at_least_minus_one'] and row['independent_visible_scale'] for row in rows)):
                         w.error=f'EMG power verification failed: {smoke_power_report}'
                     smoke_power_stage=2;dialog.close()

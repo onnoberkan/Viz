@@ -28,7 +28,7 @@ def trim_pieces(pieces, start, end):
     return result
 
 
-def process_emg(pieces, fs, low=1., high=500., rms_ms=100., cancelled=lambda:False, include_power=False):
+def process_emg(pieces, fs, low=1., high=500., rms_ms=100., cancelled=lambda:False, include_power=False, power_band=(1.,10.)):
     """Process continuous runs independently, retaining native times and amplitude units.
 
     RMS = sqrt(mean(abs(hilbert(bandpassed))**2)) over a centered moving window.
@@ -67,9 +67,13 @@ def process_emg(pieces, fs, low=1., high=500., rms_ms=100., cancelled=lambda:Fal
         rms=np.sqrt(np.maximum(0.,uniform_filter1d(envelope**2,size=window,mode='reflect')))
         signal=dict(x=x,bandpass=filtered,envelope=envelope,rms=rms)
         if include_power:
-            signal['power']=envelope_band_power(x,envelope,fs,cancelled)
-            if not np.isfinite(signal['power']).any():
-                warnings.append('No full centered 1-second window in this run; its 1–10 Hz power trace is unavailable.')
+            try:
+                signal['power']=envelope_band_power(x,envelope,fs,cancelled,low=power_band[0],high=power_band[1])
+                if not np.isfinite(signal['power']).any():
+                    warnings.append('No full centered 1-second window in this run; its power trace is unavailable.')
+            except ValueError as error:
+                signal['power']=np.full(len(x),np.nan)
+                warnings.append(f'Power trace unavailable: {error}')
         output.append(signal)
         if len(y)<math.ceil(3.*fs/low):
             warnings.append('This run contains fewer than three low-cutoff cycles; estimates near its edges may be less reliable.')

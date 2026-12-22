@@ -300,6 +300,56 @@ class CropNavigationTests(unittest.TestCase):
         self.assertFalse(hasattr(self.dialog.neuron,'processed_curves'))
         self.assertTrue(all(panel.processed_curves for panel in self.dialog.emg_panels.values()))
 
+    def drag_height(self,panel,delta):
+        from PySide6.QtCore import QPointF,QPoint
+        from PySide6.QtGui import QMouseEvent
+        grip=panel.height_grip;start=grip.mapToGlobal(grip.rect().center());end=start+QPoint(0,delta)
+        for kind,pos,button,buttons in ((QEvent.MouseButtonPress,start,Qt.LeftButton,Qt.LeftButton),
+                (QEvent.MouseMove,end,Qt.NoButton,Qt.LeftButton),(QEvent.MouseButtonRelease,end,Qt.LeftButton,Qt.NoButton)):
+            self.app.sendEvent(grip,QMouseEvent(kind,QPointF(grip.mapFromGlobal(pos)),QPointF(pos),button,buttons,Qt.NoModifier))
+            self.app.processEvents()
+
+    def test_emg_height_drag_is_independent_and_keeps_power_time_and_annotations(self):
+        second=SimpleNamespace(name='EMG 2',key=('EMG 2',2,1000.,1.,1.),fs=1000.)
+        self.dialog.channels.append(second);self.dialog.show_emg();self.complete('crop_emg')
+        d=self.dialog;d.emg_high.setValue(200);d.emg_filter.setChecked(True);d.emg_power.setChecked(True);self.finish_power()
+        self.app.processEvents();panels=list(d.emg_panels.values());first,second=panels
+        self.assertEqual([p.plot.height() for p in panels],[220,220])
+        first.plot.setXRange(3,7,padding=0)
+        raw=first.curves[0].getOriginalDataset()[1].copy();power=first.power_curves[0].getOriginalDataset()[1].copy()
+        jobs=list(self.jobs);revision=d.emg_revision;changes=self.flags.connect().total_changes
+        marks=CropStore(self.flags).load(d.view).tremors
+        self.drag_height(first,110)
+        self.assertEqual(first.plot.height(),330);self.assertEqual(second.plot.height(),220)
+        self.assertEqual(d.neuron.plot.height(),104);self.assertTrue(d.locked)
+        self.assertGreater(d.emg_scroll.verticalScrollBar().maximum(),0)
+        np.testing.assert_allclose(first.plot.getViewBox().viewRange()[0],[3,7])
+        np.testing.assert_allclose(first.power_view.viewRange()[0],[3,7])
+        self.assertEqual(first.power_view.geometry(),first.box.sceneBoundingRect())
+        np.testing.assert_array_equal(first.curves[0].getOriginalDataset()[1],raw)
+        np.testing.assert_array_equal(first.power_curves[0].getOriginalDataset()[1],power)
+        d.set_locked(False);self.drag_height(second,55)
+        self.assertEqual(second.plot.height(),275);self.assertEqual(first.plot.height(),330)
+        self.assertEqual(self.jobs,jobs);self.assertEqual(d.emg_revision,revision)
+        self.assertEqual(self.flags.connect().total_changes,changes)
+        self.assertEqual(CropStore(self.flags).load(d.view).tremors,marks)
+        self.assert_stable()
+
+    def test_emg_height_follows_channel_navigation_and_double_click_resets(self):
+        from PySide6.QtTest import QTest
+        d=self.dialog;panel=next(iter(d.emg_panels.values()));self.drag_height(panel,125)
+        self.assertEqual(panel.plot.height(),345)
+        d.next_recording_button.click();self.complete('crop_emg');self.app.processEvents()
+        panel=next(iter(d.emg_panels.values()));self.assertEqual(panel.plot.height(),345)
+        d.next_patient_button.click();self.complete('library');self.complete('crop_emg');self.app.processEvents()
+        panel=next(iter(d.emg_panels.values()));self.assertEqual(panel.plot.height(),345)
+        QTest.mouseDClick(panel.height_grip,Qt.LeftButton);self.app.processEvents()
+        self.assertEqual(panel.plot.height(),220);self.assertNotIn(panel.channel.name,d.emg_plot_heights)
+        panel.set_plot_height(1);self.assertEqual(panel.plot.height(),100)
+        panel.set_plot_height(10000);self.assertEqual(panel.plot.height(),1200)
+        panel.set_plot_height(None);self.assertEqual(panel.plot.height(),220)
+        self.assert_stable()
+
     @staticmethod
     def modulated_emg(channel,start,end,*_):
         x=start+np.arange(int(np.ceil((end-start)*channel.fs)))/channel.fs;x=x[x<end]
@@ -342,8 +392,51 @@ class CropNavigationTests(unittest.TestCase):
         self.assertEqual(CropStore(self.flags).load(d.view).tremors,marks)
         self.assertEqual(self.flags.connect().total_changes,changes)
 
+    def test_power_range_updates_reference_and_discards_old_cache_while_hidden(self):
+        from emg_processing import process_emg
+        from emg_power import normalize_recording_power
+        d=self.dialog;self.assertEqual((d.emg_power_low.value(),d.emg_power_high.value()),(1,10))
+        self.assertFalse(d.emg_power_low.isEnabled())
+        d.emg_high.setValue(200);d.emg_filter.setChecked(True);d.emg_power.setChecked(True);self.finish_power()
+        panel=next(iter(d.emg_panels.values()));panel.plot.setXRange(3,7,padding=0)
+        marks=CropStore(self.flags).load(d.view).tremors;changes=self.flags.connect().total_changes
+        d.emg_power_low.setValue(3);d.emg_power_high.setValue(8);self.finish_power()
+        full,_=process_emg(self.modulated_emg(self.channel,0,20),self.channel.fs,1,200,100,include_power=True,power_band=(3,8))
+        normalize_recording_power(full,self.channel.fs)
+        np.testing.assert_allclose(panel.power_curves[0].getOriginalDataset()[1],full[0]['power'],equal_nan=True)
+        self.assertIn('3–8 Hz',panel.plot.getAxis('right').toolTip())
+        np.testing.assert_allclose(panel.power_view.viewRange()[0],[3,7])
+        np.testing.assert_allclose(panel.plot.getViewBox().viewRange()[0],[3,7])
+        self.assertEqual((d.emg_low.value(),d.emg_high.value()),(1,200))
+        d.emg_power_low.setValue(4);d.emg_filter_timer.stop();d.load_emg(preserve_range=True)
+        old=next(job for job in reversed(self.jobs) if job[0]=='crop_emg')
+        with patch('crop_ui.reader.read_channel',side_effect=self.modulated_emg):result=old[2]()
+        d.emg_power.setChecked(False);jobs=list(self.jobs)
+        d.emg_power_high.setValue(9) # An edit while hidden must invalidate even a pending cache.
+        self.assertEqual(self.jobs,jobs);old[3](result);self.assertFalse(d.emg_power_ready)
+        d.emg_power.setChecked(True);self.assertTrue(d.emg_filter_timer.isActive());self.finish_power()
+        self.assertTrue(d.emg_power_ready);self.assertIn('4–9 Hz',panel.plot.getAxis('right').toolTip())
+        self.assertEqual(CropStore(self.flags).load(d.view).tremors,marks)
+        self.assertEqual(self.flags.connect().total_changes,changes)
+
+    def test_invalid_power_band_keeps_other_traces_and_recovers(self):
+        d=self.dialog;d.emg_high.setValue(200);d.emg_filter.setChecked(True);d.emg_power.setChecked(True)
+        d.emg_power_low.setValue(20);self.finish_power()
+        panel=next(iter(d.emg_panels.values()))
+        self.assertIn('0 ≤ low < high',d.emg_filter_status.text())
+        self.assertEqual(len(panel.processed_curves),3);self.assertFalse(panel.power_curves)
+        d.emg_power_low.setValue(1);d.emg_power_high.setValue(600);self.finish_power()
+        self.assertEqual(len(panel.processed_curves),3)
+        self.assertIn('at most 500 Hz',panel.load_status.text())
+        self.assertTrue(all(np.isnan(c.getOriginalDataset()[1]).all() for c in panel.power_curves))
+        d.emg_power_high.setValue(8);self.finish_power()
+        self.assertTrue(d.emg_power_ready)
+        self.assertTrue(any(np.isfinite(c.getOriginalDataset()[1]).any() for c in panel.power_curves))
+        self.assertFalse(d.emg_filter_status.isVisible());self.assertEqual(self.viewer.error,'')
+
     def test_power_preferences_follow_navigation_and_partial_windows_are_not_plotted(self):
         d=self.dialog;d.emg_high.setValue(200);d.emg_filter.setChecked(True);d.emg_power.setChecked(True)
+        d.emg_power_low.setValue(3);d.emg_power_high.setValue(8)
         self.finish_power();panel=next(iter(d.emg_panels.values()))
         x,power=panel.power_curves[0].getOriginalDataset();finite=np.isfinite(power)
         self.assertTrue(np.isnan(power[x<.5]).all());self.assertTrue(np.isnan(power[x>19.5]).all())
@@ -356,6 +449,7 @@ class CropNavigationTests(unittest.TestCase):
         d.next_recording_button.click()
         with patch('crop_ui.reader.read_channel',side_effect=self.modulated_emg):self.complete('crop_emg')
         self.assertTrue(d.emg_power.isChecked());self.assertTrue(d.emg_power_ready)
+        self.assertEqual((d.emg_power_low.value(),d.emg_power_high.value()),(3,8))
         self.assertTrue(all(panel.power_curves for panel in d.emg_panels.values()))
         self.assert_stable()
 
