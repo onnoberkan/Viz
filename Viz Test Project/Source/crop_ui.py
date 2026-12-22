@@ -5,10 +5,10 @@ from pathlib import Path
 import sqlite3
 
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, QEvent, Signal
+from PySide6.QtCore import Qt, QEvent, Signal, QTimer
 from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout,
-    QLabel, QListView, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QSpinBox, QSplitter, QVBoxLayout, QWidget, QScrollArea, QLayout)
+    QLabel, QListView, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QSpinBox, QDoubleSpinBox, QSplitter, QVBoxLayout, QWidget, QScrollArea, QLayout)
 
 import alpha_reader as reader
 from crop_data import CropStore, SPAN_TYPES, use_selected_cluster
@@ -17,6 +17,7 @@ from recording_spans import SpanStore
 from spike_sort_ui import SpikeOverlay
 from spike_sorting import SpikeSortStore, channel_identity
 from unit_acceptance import UnitAcceptanceStore
+from emg_processing import validate_settings, context_seconds, process_emg, trim_pieces, trim_processed
 
 
 def titled(name,detail):
@@ -27,8 +28,9 @@ class SpanBox(pg.ViewBox):
     """A plot area where, while editing, dragging marks or moves a span instead of moving along the recording."""
     dragged=Signal(float,float,bool)
     editing=False
+    selecting=False
     def mouseDragEvent(self, event, axis=None):
-        if not self.editing or axis is not None or event.button()!=Qt.LeftButton:return super().mouseDragEvent(event,axis)
+        if not (self.editing or self.selecting) or axis is not None or event.button()!=Qt.LeftButton:return super().mouseDragEvent(event,axis)
         event.accept()
         self.dragged.emit(self.mapToView(event.buttonDownPos()).x(),self.mapToView(event.pos()).x(),event.isFinish())
 
@@ -93,9 +95,50 @@ class EmgPanel(TracePanel):
     def __init__(self, dialog, channel):
         self.box=SpanBox();super().__init__(dialog,channel,self.box)
         self.key=channel_identity(channel);self.regions=[];self.preview=None;self.moving=None
+        self.processed_curves=[];self.raw_pieces=[];self.psd_preview=None
         self.box.dragged.connect(self.drag);self.plot.scene().sigMouseClicked.connect(self.pick)
         for interval in dialog.review.tremors.get(self.key,[]):self.make_region(*interval)
         self.apply_range();self.refresh()
+
+    def clear_processing(self):
+        for curve in self.processed_curves:self.plot.removeItem(curve)
+        self.processed_curves=[]
+        for curve in self.curves:curve.setPen(pg.mkPen('#2B303B',width=1))
+
+    def set_pieces(self,pieces,error=None):
+        self.clear_processing();self.raw_pieces=pieces
+        super().set_pieces(pieces,error);self.redraw_raw()
+
+    def redraw_raw(self):
+        enabled=getattr(self.dialog,'emg_filter',None)
+        center=getattr(self.dialog,'emg_center_raw',None)
+        centered=bool(enabled and enabled.isChecked() and center and center.isChecked())
+        for curve,piece in zip(self.curves,self.raw_pieces):
+            values=piece['y']
+            if centered and len(values):values=values.astype('float64')-values.mean()
+            curve.setData(piece['x'],values)
+        self.apply_trace_visibility()
+        self.plot.enableAutoRange(axis='y')
+
+    def apply_trace_visibility(self):
+        choices=getattr(self.dialog,'emg_trace_checks',{})
+        for curve in self.curves:curve.setVisible(not choices or choices['raw'].isChecked())
+        for curve in self.processed_curves:
+            curve.setVisible(not choices or choices[curve.emg_trace_kind].isChecked())
+
+    def set_processing(self,pieces,warnings=()):
+        self.clear_processing()
+        colors={'bandpass':'#2878B5','envelope':'#9467BD','rms':'#D55E00'}
+        for piece in pieces:
+            for name,color in colors.items():
+                curve=self.plot.plot(piece['x'],piece[name],pen=pg.mkPen(color,width=2 if name=='rms' else 1.2))
+                curve.emg_trace_kind=name
+                curve.setZValue(2 if name=='rms' else 1);self.processed_curves.append(curve)
+        if pieces:
+            for curve in self.curves:curve.setPen(pg.mkPen('#9AA0A9',width=1))
+        self.apply_trace_visibility()
+        self.plot.enableAutoRange(axis='y')
+        self.load_status.setText(' '.join(warnings));self.load_status.setVisible(bool(warnings))
 
     def make_region(self,start,end,kind=None):
         region=pg.LinearRegionItem((start,end),bounds=(0.,self.dialog.view.duration),movable=False)
@@ -109,8 +152,9 @@ class EmgPanel(TracePanel):
 
     def refresh(self):
         """Match the edges and the title to the saved spans, the lock and the selection."""
-        editing=self.box.editing=not self.dialog.locked
-        self.plot.viewport().setCursor(Qt.CrossCursor if editing else Qt.ArrowCursor)
+        selecting=self.box.selecting=bool(getattr(self.dialog,'emg_psd_select',None) and self.dialog.emg_psd_select.isChecked())
+        editing=self.box.editing=not self.dialog.locked and not selecting
+        self.plot.viewport().setCursor(Qt.CrossCursor if editing or selecting else Qt.ArrowCursor)
         first,last=self.trace();seconds={};chosen=None
         for region in self.regions:
             start,end=region.saved=region.getRegion();seconds[region.kind]=seconds.get(region.kind,0)+end-start
@@ -198,7 +242,24 @@ class EmgPanel(TracePanel):
         edge=min((e for e in edges if low<=e<=high and all(abs(e-old)>1e-6 for old in skip)),key=lambda e:abs(e-x),default=x)
         return edge if abs(edge-x)<=6*(high-low)/max(self.plot.width(),1) else x
 
+    def select_psd(self,a,b,done):
+        if not self.dialog.traces_ready:return
+        low,high=self.box.viewRange()[0];first,last=self.trace()
+        start,end=sorted(min(max(x,max(low,first)),min(high,last)) for x in (a,b))
+        if self.psd_preview is None:
+            self.psd_preview=pg.LinearRegionItem((start,end),movable=False,
+                brush=pg.mkBrush(40,120,181,45),pen=pg.mkPen('#2878B5',width=2))
+            self.psd_preview.setZValue(50);self.plot.addItem(self.psd_preview,ignoreBounds=True)
+        self.psd_preview.setRegion((start,end))
+        if not done:return
+        self.clear_psd_selection()
+        if end-start>4*(high-low)/max(self.plot.width(),1):self.dialog.add_emg_psd(self.channel,start,end)
+
+    def clear_psd_selection(self):
+        if self.psd_preview is not None:self.plot.removeItem(self.psd_preview);self.psd_preview=None
+
     def drag(self,a,b,done):
+        if self.box.selecting:return self.select_psd(a,b,done)
         if self.preview is None:
             self.moving=next((r for r in self.regions if r.saved[0]<=a<=r.saved[1] and self.can_move(r)),None)
             if self.moving is None:self.dialog.select_span(None)
@@ -242,7 +303,7 @@ class EmgPanel(TracePanel):
         self.save_regions()
 
     def pick(self,event):
-        if self.dialog.locked or event.button()!=Qt.LeftButton:return
+        if self.dialog.locked or self.box.selecting or event.button()!=Qt.LeftButton:return
         x=self.box.mapSceneToView(event.scenePos()).x()
         # Rest is the background, so a click on it only clears the selection.
         self.dialog.select_span(next((region for region in self.regions if region.kind!='rest' and region.saved[0]<=x<=region.saved[1]),None))
@@ -254,9 +315,9 @@ class CropDialog(QDialog):
     def __init__(self, viewer, views):
         super().__init__(viewer)
         self.viewer=viewer;self.flags=viewer.flags;self.store=CropStore(self.flags)
-        self.patient=viewer.patient;self.views=list(views)
+        self.patient=viewer.patient;self.views=[];self.pending_patient=None;self.changing_recording=False
         self.view=None;self.review=None;self.channels=[];self.sorted={};self.roles={};self.emg_panels={};self.emg_revision=0;self.locked=True;self.matching=False
-        self.kind='voluntary';self.selected=None;self.history=[]
+        self.kind='voluntary';self.selected=None;self.history=[];self.traces_ready=False
         self.good_saved=False;self.good_filter_changed=False
         self.setWindowTitle(f'Crop Data · {self.patient}')
         self.resize(1180,min(880,viewer.screen().availableGeometry().height()-40))
@@ -264,7 +325,7 @@ class CropDialog(QDialog):
         split=QSplitter(Qt.Horizontal);layout.addWidget(split,1)
         left=QWidget();ll=QVBoxLayout(left);ll.addWidget(QLabel('Recordings'))
         self.recordings=QListWidget();ll.addWidget(self.recordings,1);split.addWidget(left)
-        right=QWidget();rl=QVBoxLayout(right);split.addWidget(right);split.setSizes([235,945])
+        right=QWidget();self.review_page=right;rl=QVBoxLayout(right);split.addWidget(right);split.setSizes([235,945])
         crop_row=QHBoxLayout();self.heading=QLabel();self.heading.setObjectName('heading');crop_row.addWidget(self.heading,1)
         self.good_recording=QCheckBox('Good recording');self.good_recording.setEnabled(False)
         self.good_recording.setToolTip('Mark the selected recording as good. Changes save automatically.')
@@ -299,6 +360,51 @@ class CropDialog(QDialog):
         for button,action,keys in ((self.remove_button,self.remove_span,(Qt.Key_Backspace,Qt.Key_Delete)),(self.undo_button,self.undo,(QKeySequence.Undo,))):
             button.setAutoDefault(False);button.clicked.connect(action);emg_row.addWidget(button)
             for key in keys:QShortcut(QKeySequence(key),self,activated=action)
+        self.emg_filter_controls=QWidget();filter_row=QHBoxLayout(self.emg_filter_controls)
+        filter_row.setContentsMargins(0,0,0,0)
+        self.emg_filter=QCheckBox('Filter EMG');filter_row.addWidget(self.emg_filter)
+        self.emg_filter.setToolTip('Overlay bandpass, Hilbert amplitude envelope, and RMS of that envelope on every EMG trace. Display only.')
+        filter_row.addWidget(QLabel('Bandpass'))
+        self.emg_low=QDoubleSpinBox();self.emg_high=QDoubleSpinBox()
+        for box,value in ((self.emg_low,1.),(self.emg_high,500.)):
+            box.setRange(.01,100000.);box.setDecimals(2);box.setValue(value);box.setSuffix(' Hz')
+            box.setKeyboardTracking(False);box.setEnabled(False);filter_row.addWidget(box)
+        filter_row.insertWidget(filter_row.indexOf(self.emg_high),QLabel('to'))
+        filter_row.addWidget(QLabel('RMS window'))
+        self.emg_rms_window=QDoubleSpinBox();self.emg_rms_window.setRange(1.,2000.)
+        self.emg_rms_window.setValue(100.);self.emg_rms_window.setDecimals(0);self.emg_rms_window.setSuffix(' ms')
+        self.emg_rms_window.setKeyboardTracking(False);self.emg_rms_window.setEnabled(False);filter_row.addWidget(self.emg_rms_window)
+        self.emg_rms_window.setToolTip('Centered moving RMS of the Hilbert amplitude envelope, not RMS of the bandpassed voltage.')
+        self.emg_center_raw=QCheckBox('Center raw');self.emg_center_raw.setChecked(True);self.emg_center_raw.setEnabled(False)
+        self.emg_center_raw.setToolTip('Remove each displayed run’s mean from the gray trace only, to compare shapes around zero. Stored samples and derived traces are unchanged.')
+        self.emg_center_raw.toggled.connect(self.refresh_emg_baselines);filter_row.addWidget(self.emg_center_raw)
+        filter_row.addStretch(1);rl.addWidget(self.emg_filter_controls)
+        self.emg_filter_legend=QWidget();trace_row=QHBoxLayout(self.emg_filter_legend)
+        trace_row.setContentsMargins(0,0,0,0);trace_row.addWidget(QLabel('Show:'))
+        self.emg_trace_checks={}
+        for name,label,color in (('raw','Raw EMG','#777D87'),('bandpass','Bandpassed','#2878B5'),
+                                 ('envelope','Hilbert envelope','#9467BD'),('rms','RMS','#D55E00')):
+            check=QCheckBox(label);check.setChecked(True);check.setEnabled(name=='raw')
+            check.setStyleSheet(f'QCheckBox:enabled {{ color: {color}; }}')
+            check.setToolTip('Show or hide this trace on every EMG channel. Visibility does not change processing or saved markings.' +
+                             (' Enable Filter EMG to calculate this trace.' if name!='raw' else ''))
+            self.emg_trace_checks[name]=check;trace_row.addWidget(check)
+            check.toggled.connect(self.refresh_emg_visibility)
+        units=QLabel('Same amplitude units');units.setObjectName('muted');trace_row.addWidget(units)
+        trace_row.addStretch(1);rl.addWidget(self.emg_filter_legend)
+        self.emg_filter_status=QLabel();self.emg_filter_status.setWordWrap(True);self.emg_filter_status.hide();rl.addWidget(self.emg_filter_status)
+        self.emg_filter_timer=QTimer(self);self.emg_filter_timer.setSingleShot(True);self.emg_filter_timer.setInterval(200)
+        self.emg_filter_timer.timeout.connect(lambda:self.load_emg(preserve_range=self.traces_ready))
+        self.emg_filter.toggled.connect(self.request_emg_processing)
+        for box in (self.emg_low,self.emg_high,self.emg_rms_window):box.valueChanged.connect(self.request_emg_processing)
+        psd_row=QHBoxLayout()
+        self.emg_psd_select=QCheckBox('Select PSD segment');self.emg_psd_select.toggled.connect(self.toggle_psd_selection)
+        self.emg_psd_select.setToolTip('Drag across any EMG trace to add its raw and filtered PSDs to the comparison window. Saved movement spans are unchanged.')
+        psd_row.addWidget(self.emg_psd_select)
+        self.emg_psd_hint=QLabel('Drag on an EMG in PSD mode; selections can come from different recordings.')
+        self.emg_psd_hint.setObjectName('muted');self.emg_psd_hint.setWordWrap(True);psd_row.addWidget(self.emg_psd_hint,1)
+        self.emg_psd_button=QPushButton('PSD comparisons');self.emg_psd_button.setAutoDefault(False)
+        self.emg_psd_button.clicked.connect(self.open_emg_psd);psd_row.addWidget(self.emg_psd_button);rl.addLayout(psd_row)
         self.emg_scroll=QScrollArea();self.emg_scroll.setWidgetResizable(True);self.emg_scroll.setFrameShape(QFrame.NoFrame);rl.addWidget(self.emg_scroll,1)
         # Keep the neuron as wide as the EMG traces when their scroll bar appears.
         bar=self.emg_scroll.verticalScrollBar()
@@ -308,22 +414,87 @@ class CropDialog(QDialog):
         self.ecog.setSpacing(4);rl.addWidget(self.ecog)
         bottom=QHBoxLayout();self.message=QLabel();self.message.setWordWrap(True);bottom.addWidget(self.message,1)
         self.export_button=QPushButton('Export good_channels.json');bottom.addWidget(self.export_button)
+        self.next_recording_button=QPushButton('Next recording');bottom.addWidget(self.next_recording_button)
         self.next_patient_button=QPushButton('Next patient');bottom.addWidget(self.next_patient_button)
-        following=self.next_patient_name()
-        self.next_patient_button.setEnabled(following is not None)
-        self.next_patient_button.setToolTip(f'Open Crop Data for {following}.' if following else 'No later patient in the current patient list.')
+        for button in (self.next_recording_button,self.next_patient_button):button.setAutoDefault(False)
         rl.addLayout(bottom)
-        for view in self.views:self.recordings.addItem(view.label)
         self.recordings.currentRowChanged.connect(self.select_recording)
         self.spike_channel.currentIndexChanged.connect(self.choose_spike_channel)
         self.crop_button.clicked.connect(self.compute_crop)
         self.ecog.itemChanged.connect(self.mark_ecog)
         self.export_button.clicked.connect(self.export_json)
         self.next_patient_button.clicked.connect(self.next_patient)
-        if self.views:
-            active=self.flags.identity(viewer.view)[0] if viewer.view is not None else None
-            index=next((i for i,view in enumerate(self.views) if self.flags.identity(view)[0]==active),0)
-            self.recordings.setCurrentRow(index)
+        self.next_recording_button.clicked.connect(self.next_recording)
+        self.set_patient(viewer.patient,views,follow_active=True)
+
+    def begin_patient(self,name):
+        """Keep the existing window visible while the next patient's headers load."""
+        self.emg_filter_timer.stop();self.traces_ready=False
+        self.pending_patient=name;self.emg_revision+=1
+        self.viewer.revisions['crop_emg']=self.viewer.revisions.get('crop_emg',0)+1
+        self.recordings.setEnabled(False);self.review_page.setEnabled(False)
+        self.message.setText(f'Loading {name}…')
+
+    def patient_load_failed(self,error):
+        # The old review is still visible. Restore its main-window selection too.
+        self.pending_patient=None
+        self.recordings.setEnabled(True);self.review_page.setEnabled(True)
+        self.viewer.patient=self.patient
+        self.viewer.list_views((list(self.views),[]))
+        if self.view is not None:
+            self.viewer.show_crop_recording(self.view);self.load_emg()
+        self.update_navigation();self.message.setText(f'Could not open the next patient: {error}')
+
+    def set_patient(self,name,views,follow_active=False):
+        updates=self.updatesEnabled();self.setUpdatesEnabled(False)
+        try:
+            self.emg_revision+=1;self.pending_patient=None
+            self.patient=name;self.view=None;self.review=None;self.message.clear()
+            self.views=[view for view in views if view.sources and
+                        all(source.path.suffix.lower() in ('.map','.plx') for source in view.sources)]
+            self.setWindowTitle(f'Crop Data · {name}')
+            self.recordings.blockSignals(True);self.recordings.clear()
+            for view in self.views:self.recordings.addItem(view.label)
+            self.recordings.blockSignals(False)
+            self.recordings.setEnabled(True);self.review_page.setEnabled(True)
+            self.lock_button.setEnabled(bool(self.views))
+            if self.views:
+                active=(self.flags.identity(self.viewer.view)[0]
+                        if follow_active and self.viewer.view is not None else None)
+                index=next((i for i,view in enumerate(self.views) if self.flags.identity(view)[0]==active),0)
+                self.recordings.setCurrentRow(index)
+            else:
+                self.channels=[];self.sorted={};self.emg_panels={};self.selected=None;self.history=[]
+                self.good_recording.setEnabled(False);self.spike_channel.clear();self.ecog.clear()
+                self.heading.setText(name);self.crop_status.setText('No MAP or PLX recordings for this patient. MPX recordings are skipped.')
+                self.neuron.set_channel(None,None,'needs review');self.neuron.plot.clear();self.neuron.curves=[]
+                self.neuron.load_status.hide()
+                page=QWidget();layout=QVBoxLayout(page);layout.addWidget(QLabel('No recordings to review.'))
+                old=self.emg_scroll.takeWidget()
+                if old:old.deleteLater()
+                self.emg_scroll.setWidget(page);self.emg_key.hide();self.emg_tools.hide()
+                self.emg_psd_select.setEnabled(False)
+                self.emg_filter_controls.hide();self.emg_filter_legend.hide();self.emg_filter_status.hide()
+                self.ecog.hide();self.ecog_title.clear();self.message.clear()
+            self.update_navigation()
+        finally:self.setUpdatesEnabled(updates)
+
+    def update_navigation(self):
+        following=self.next_patient_name()
+        ready=self.pending_patient is None
+        self.next_patient_button.setEnabled(ready and following is not None)
+        self.next_patient_button.setToolTip(f'Continue in this window with {following}.' if following else 'No later patient with MAP or PLX recordings in the current patient list.')
+        index=self.recordings.currentRow()+1
+        available=index<len(self.views)
+        self.next_recording_button.setEnabled(ready and (available or following is not None))
+        self.next_recording_button.setToolTip(f'Open {self.views[index].label} in this window.' if available else
+            f'Continue with the first recording of {following}.' if following else 'No later MAP or PLX recording in the current patient list.')
+
+    def next_recording(self):
+        if self.pending_patient is not None:return
+        index=self.recordings.currentRow()+1
+        if index<len(self.views):self.recordings.setCurrentRow(index)
+        else:self.next_patient()
 
     def next_patient_name(self):
         patients=[]
@@ -333,19 +504,12 @@ class CropDialog(QDialog):
             if not item.isHidden() and data and data[0]=='patient':patients.append(data[1])
         if self.patient not in patients:return None
         index=patients.index(self.patient)+1
-        return patients[index] if index<len(patients) else None
+        return next((name for name in patients[index:] if self.viewer.crop_files(name)),None)
 
     def next_patient(self):
+        if self.pending_patient is not None:return
         name=self.next_patient_name()
-        if name is None:return
-        if self.view is not None and not self.save():return
-        viewer=self.viewer
-        if not viewer.save_neuron_note():return
-        geometry=self.geometry()
-        viewer.open_patient(name)
-        if viewer.patient!=name:return
-        viewer.open_crop_data()
-        if viewer.crop_dialog is not None:viewer.crop_dialog.setGeometry(geometry)
+        if name is not None:self.viewer.open_patient(name)
 
     def save(self):
         if self.view is None:return False
@@ -376,13 +540,24 @@ class CropDialog(QDialog):
         self.message.setText('Recording marked good and saved.' if good else 'Good recording mark removed and saved.')
 
     def select_recording(self,index):
-        if index<0 or index>=len(self.views):return
+        if self.changing_recording or self.pending_patient is not None or not 0<=index<len(self.views):return
+        if self.view is not None and self.view is not self.views[index] and not self.save():
+            previous=next((i for i,view in enumerate(self.views) if view is self.view),-1)
+            self.recordings.blockSignals(True);self.recordings.setCurrentRow(previous);self.recordings.blockSignals(False)
+            return
+        updates=self.updatesEnabled();self.setUpdatesEnabled(False);self.changing_recording=True
+        try:self._select_recording(index)
+        finally:
+            self.changing_recording=False;self.update_navigation();self.setUpdatesEnabled(updates)
+
+    def _select_recording(self,index):
         if not self.viewer.show_crop_recording(self.views[index]):
             previous=next((i for i,view in enumerate(self.views) if view is self.view),-1)
             self.recordings.blockSignals(True);self.recordings.setCurrentRow(previous);self.recordings.blockSignals(False)
             return
+        self.emg_filter_timer.stop();self.traces_ready=False
         self.emg_revision+=1
-        self.good_recording.setEnabled(False)
+        self.good_recording.setEnabled(False);self.message.clear()
         self.view=self.views[index]
         try:
             good=self.flags.is_good(self.view)
@@ -514,9 +689,13 @@ class CropDialog(QDialog):
         if old:old.deleteLater()
         self.emg_scroll.setWidget(page)
         self.emg_key.setVisible(bool(self.emg_panels));self.set_locked(True)
+        self.emg_psd_select.setEnabled(bool(self.emg_panels))
+        self.emg_filter_controls.setVisible(bool(self.emg_panels))
+        self.emg_filter_legend.setVisible(bool(self.emg_panels))
         self.load_emg()
 
     def set_locked(self,locked):
+        if not locked and self.emg_psd_select.isChecked():self.emg_psd_select.setChecked(False)
         self.locked=locked;self.lock_button.setText('Unlock to edit' if locked else 'Lock')
         self.emg_tools.setVisible(not locked and bool(self.emg_panels));self.kinds['erase'].setText('Not marked' if locked else 'Erase')
         self.emg_key.setAttribute(Qt.WA_TransparentForMouseEvents,locked)
@@ -569,29 +748,110 @@ class CropDialog(QDialog):
             if panel.plot.getViewBox() is not source:panel.plot.setXRange(*limits,padding=0)
         self.matching=False
 
-    def load_emg(self):
+    def toggle_psd_selection(self,enabled):
+        if enabled:self.set_locked(True)
+        for panel in self.emg_panels.values():panel.clear_psd_selection();panel.refresh()
+        self.emg_psd_hint.setText('Drag across an EMG to add a PSD comparison. Movement spans stay locked.' if enabled else
+                                'Drag on an EMG in PSD mode; selections can come from different recordings.')
+
+    def open_emg_psd(self):
+        if self.viewer.emg_psd_dialog is None:
+            from emg_psd_ui import EmgPsdDialog
+            self.viewer.emg_psd_dialog=EmgPsdDialog(self.viewer)
+        dialog=self.viewer.emg_psd_dialog;dialog.show();dialog.raise_();dialog.activateWindow()
+        return dialog
+
+    def add_emg_psd(self,channel,start,end):
+        if self.view is None or self.pending_patient is not None or not self.traces_ready:return
+        settings=(self.emg_low.value(),self.emg_high.value(),self.emg_rms_window.value())
+        try:validate_settings(*settings)
+        except ValueError as error:
+            self.message.setText(f'PSD not added: {error}');return
+        self.open_emg_psd().add_segment(patient=self.patient,recording=self.view.label,channel=channel,
+            start=start,end=end,duration=self.view.duration,settings=settings,
+            source_cache=self.viewer.source_cache,wave_cache=self.viewer.wave_cache)
+
+    def processing_settings(self):
+        if not self.emg_filter.isChecked():return None
+        settings=(self.emg_low.value(),self.emg_high.value(),self.emg_rms_window.value())
+        validate_settings(*settings)
+        return settings
+
+    def refresh_emg_baselines(self,*_):
+        centered=self.emg_filter.isChecked() and self.emg_center_raw.isChecked()
+        self.emg_trace_checks['raw'].setText('Raw EMG (centered)' if centered else 'Raw EMG')
+        for panel in self.emg_panels.values():panel.redraw_raw()
+
+    def refresh_emg_visibility(self,*_):
+        self.emg_center_raw.setEnabled(self.emg_filter.isChecked() and self.emg_trace_checks['raw'].isChecked())
+        for panel in self.emg_panels.values():panel.apply_trace_visibility()
+
+    def request_emg_processing(self,*_):
+        enabled=self.emg_filter.isChecked()
+        for box in (self.emg_low,self.emg_high,self.emg_rms_window):box.setEnabled(enabled)
+        for name,check in self.emg_trace_checks.items():check.setEnabled(name=='raw' or enabled)
+        self.emg_filter_legend.setVisible(bool(self.emg_panels))
+        self.refresh_emg_visibility()
+        self.refresh_emg_baselines()
+        self.emg_filter_timer.stop()
+        if self.view is None or self.pending_patient is not None:return
+        self.emg_revision+=1
+        self.viewer.revisions['crop_emg']=self.viewer.revisions.get('crop_emg',0)+1
+        for panel in self.emg_panels.values():panel.clear_processing()
+        self.emg_filter_timer.start()
+
+    def load_emg(self,preserve_range=False):
+        if self.view is None or self.pending_patient is not None:return
         self.emg_revision+=1;revision=self.emg_revision
-        panels=[*self.emg_panels.values(),self.neuron]
-        if self.neuron.channel is None:self.neuron.set_pieces([]);panels.remove(self.neuron)
-        # The loader gets channels and times only, not the panels, which must be freed on the main thread.
-        jobs=[(panel.channel,*panel.apply_range()) for panel in panels]
+        settings=None;problem=''
+        try:settings=self.processing_settings()
+        except ValueError as error:problem=str(error)
+        if not self.emg_panels:settings=None;problem=''
+        self.emg_filter_status.setText(problem);self.emg_filter_status.setVisible(bool(problem))
+        panels=list(self.emg_panels.values())
+        visible=(tuple(panels[0].plot.getViewBox().viewRange()[0]) if preserve_range and panels else None)
+        if not preserve_range:
+            self.traces_ready=False
+            if self.neuron.channel is None:self.neuron.set_pieces([])
+            else:panels.append(self.neuron)
+        # Snapshot data only: the worker never holds or accesses QWidget objects.
+        jobs=[]
         for panel in panels:
-            # Keep saved regions visible immediately; replace the previous range's waveform.
-            panel.set_pieces([]);panel.load_status.setText('Loading trace…');panel.load_status.show()
+            start,end=panel.apply_range()
+            jobs.append((panel.channel,start,end,isinstance(panel,EmgPanel)))
+            if not preserve_range:panel.set_pieces([])
+            else:panel.clear_processing()
+            panel.load_status.setText('Processing EMG…' if settings and isinstance(panel,EmgPanel) else 'Loading trace…');panel.load_status.show()
+        if visible:self.match_range(None,visible)
         cache=self.viewer.source_cache;wave_cache=self.viewer.wave_cache;view=self.view
+        def cancelled():return revision!=self.emg_revision
         def load():
             result=[]
-            for channel,start,end in jobs:
-                if revision!=self.emg_revision:raise InterruptedError('Recording or range changed')
+            for channel,start,end,is_emg in jobs:
+                if cancelled():raise InterruptedError('Recording, range or EMG filter changed')
+                processed=[];warnings=[]
                 try:
-                    resolved=reader.resolve_channels([channel],cache,lambda:revision!=self.emg_revision)[0]
-                    result.append((reader.read_channel(resolved,start,end,wave_cache),None))
-                except (OSError,ValueError,KeyError,TypeError) as error:
-                    result.append(([],str(error)))
+                    resolved=reader.resolve_channels([channel],cache,cancelled)[0]
+                    padding=context_seconds(settings[0],settings[2]) if settings and is_emg else 0.
+                    pieces=reader.read_channel(resolved,max(0.,start-padding),min(view.duration,end+padding),wave_cache)
+                    raw=trim_pieces(pieces,start,end) if padding else pieces
+                    if settings and is_emg:
+                        try:
+                            processed,warnings=process_emg(pieces,channel.fs,*settings,cancelled=cancelled)
+                            processed=trim_processed(processed,start,end)
+                        except InterruptedError:raise
+                        except ValueError as error:warnings=[str(error)]
+                    result.append((raw,None,processed,warnings))
+                except InterruptedError:raise
+                except (OSError,ValueError,KeyError,TypeError) as error:result.append(([],str(error),[],[]))
             return result
         def loaded(result):
-            if revision!=self.emg_revision or self.view is not view:return
-            for panel,(pieces,error) in zip(panels,result):panel.set_pieces(pieces,error)
+            if cancelled() or self.view is not view:return
+            for panel,(pieces,error,processed,warnings) in zip(panels,result):
+                panel.set_pieces(pieces,error)
+                if isinstance(panel,EmgPanel) and not error:panel.set_processing(processed,warnings)
+            if visible:self.match_range(None,visible)
+            self.traces_ready=True
         self.viewer.submit('crop_emg',load,loaded)
 
     def export_json(self):

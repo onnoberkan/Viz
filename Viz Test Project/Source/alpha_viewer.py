@@ -7,8 +7,8 @@ import sqlite3
 import sys
 import time
 APP_STARTED = time.perf_counter()
-VERSION = '3.7.0'
-BUILD = '85'
+VERSION = '3.7.5'
+BUILD = '90'
 import numpy as np
 from PySide6.QtCore import Qt, QObject, Signal, QRunnable, QThreadPool, QTimer, QEvent
 from PySide6.QtGui import QColor, QBrush, QIcon, QPixmap, QPainter
@@ -143,7 +143,7 @@ class Viewer(QMainWindow):
         self.sorted_icon=QIcon(marker)
         self.channels_complete=False;self.channel_error='';self.pending_channel_selection=None;self.channel_preferences=None
         self.auto_channels=True;self.quality_pending=False;self.channel_quality={};self.quality_cache=OrderedDict();self.channel_votes={}
-        self.quality_store=None;self.labels_pending=False;self.label_error='';self.spectrum_dialog=None;self.crop_dialog=None;self.crop_span=None
+        self.quality_store=None;self.labels_pending=False;self.label_error='';self.spectrum_dialog=None;self.emg_psd_dialog=None;self.crop_dialog=None;self.crop_span=None
         self.trace_timer=QTimer(self,interval=120,singleShot=True);self.trace_timer.timeout.connect(self.load_trace)
         self.setWindowTitle('Viz Test — Read-only recordings');self.resize(1240,800);self.setMinimumSize(850,560)
         outer,layout=page();self.setCentralWidget(outer);split=QSplitter(Qt.Horizontal);layout.addWidget(split)
@@ -268,6 +268,8 @@ class Viewer(QMainWindow):
         if key=='notch' and error:
             if self.spectrum_dialog:self.spectrum_dialog.notch_failed(error)
             return
+        if key=='library' and error and self.crop_dialog is not None and self.crop_dialog.pending_patient is not None:
+            self.crop_dialog.patient_load_failed(error);return
         if key=='crop_emg' and error:
             if self.crop_dialog:self.crop_dialog.message.setText(f'Could not load EMG: {error}')
             return
@@ -519,8 +521,12 @@ class Viewer(QMainWindow):
         if not data:return
         if data[0]=='patient' and data[1]!=self.patient:self.open_patient(data[1])
         elif data[0]=='view':self.select_view(self.views[data[1]])
+    def crop_files(self,name):
+        return [path for path in self.catalog.get(name,()) if path.suffix.lower() in ('.map','.plx')]
+
     def open_patient(self,name):
-        if self.crop_dialog and self.crop_dialog.patient!=name:self.crop_dialog.close()
+        dialog=self.crop_dialog
+        if dialog is not None and dialog.patient!=name and dialog.view is not None and not dialog.save():return
         if not self.clear():return
         self.patient=name;self.title.setText(self.patient_label(name));self.subtitle.setText('Loading original recordings…');self.subtitle.setToolTip('');self.views=[];self.crop_button.show();self.clinical_button.show()
         if self.clinical_dialog and self.clinical_dialog.isVisible():self.clinical_dialog.show_patient(name)
@@ -528,9 +534,11 @@ class Viewer(QMainWindow):
         for i in range(self.tree.topLevelItemCount()):
             item=self.tree.topLevelItem(i);matches=item.data(0,Qt.UserRole)==('patient',name);item.takeChildren();QTreeWidgetItem(item,['Loading…' if matches else '']);item.setExpanded(matches)
         self.tree.blockSignals(False)
-        files=self.patient_files(name);cache=self.source_cache
+        if dialog is not None:dialog.begin_patient(name)
+        files=self.crop_files(name) if dialog is not None else self.patient_files(name);cache=self.source_cache
         self.submit('library',lambda:reader.recordings(files,cache),self.list_views)
     def list_views(self,result):
+        crop_views=list(result[0])
         self.views,self.issues=result
         if self.recording_filter_active():self.views=[view for view in self.views if self.flags.identity(view)[0] in self.filtered_records]
         self.load_sort_progress()
@@ -544,6 +552,8 @@ class Viewer(QMainWindow):
         self.tree.blockSignals(False);self.filter()
         if first:self.tree.setCurrentItem(first)
         else:self.subtitle.setText('No recordings found.')
+        if self.crop_dialog is not None and self.crop_dialog.pending_patient==self.patient:
+            self.crop_dialog.set_patient(self.patient,crop_views)
     def select_view(self,view):
         self.ensure_plots()
         if not self.clear():return
@@ -669,12 +679,12 @@ class Viewer(QMainWindow):
                     self.crop_dialog.recordings.setCurrentRow(index)
             self.crop_dialog.raise_();self.crop_dialog.activateWindow();return
         from crop_ui import CropDialog
-        try:views,_=reader.recordings(self.catalog[self.patient],self.source_cache)
+        try:views,_=reader.recordings(self.crop_files(self.patient),self.source_cache)
         except (OSError,sqlite3.Error,ValueError,TypeError) as error:
             QMessageBox.warning(self,'Cannot open Crop Data',str(error));return
         dialog=CropDialog(self,views);self.crop_dialog=dialog
         def finished(_):
-            dialog.emg_revision+=1
+            dialog.emg_revision+=1;dialog.emg_filter_timer.stop()
             self.revisions['crop_emg']=self.revisions.get('crop_emg',0)+1
             if self.crop_dialog is dialog:self.crop_dialog=None
             dialog.deleteLater()
@@ -1150,6 +1160,7 @@ class Viewer(QMainWindow):
         box=QMessageBox(self);box.setWindowTitle('Recording details');box.setText('Original MAP, MPX or PLX files. Calibrated voltage axes use µV. Uncalibrated axes require acquisition calibration. File gaps removed; within-file gaps retained. Depth uses the signed filename value in millimeters.');box.setDetailedText(files+'\n\n'+units+'\n\n'+'\n'.join(self.issues));box.exec()
     def closeEvent(self,event):
         if not self.save_neuron_note():event.ignore();return
+        if self.emg_psd_dialog:self.emg_psd_dialog.shutdown()
         if self.crop_dialog:self.crop_dialog.close()
         if self.clinical_dialog:self.clinical_dialog.close()
         for window in list(self.recording_windows.values()):window.close()
@@ -1169,7 +1180,7 @@ def default_root():
     return Path(__file__).resolve().parents[2]
 
 def main():
-    parser=argparse.ArgumentParser();parser.add_argument('--root',type=Path);parser.add_argument('--smoke-test',type=Path);parser.add_argument('--smoke-patient');parser.add_argument('--smoke-channel',action='append',default=[]);parser.add_argument('--smoke-enlarge',action='store_true',help='Verify double-click inspection of a non-electrode trace');parser.add_argument('--smoke-enlarge-channel',help='Channel name fragment for double-click verification');parser.add_argument('--smoke-notes',action='store_true',help='Verify note save and reload in the configured support database');parser.add_argument('--smoke-crop',action='store_true',help='Verify crop review and JSON export in an isolated support folder');parser.add_argument('--smoke-sort',action='store_true',help='Apply one default sort to a smoke-test library');parser.add_argument('--smoke-features',action='store_true',help='Calculate features of the saved neuron in a smoke-test library');parser.add_argument('--smoke-feature-plot',choices=[m[0] for m in METRICS]);parser.add_argument('--smoke-spectra',action='store_true',help='Open Spectra and save its image');parser.add_argument('--smoke-notch',action='store_true',help='Verify the 60 Hz notch changes a sample spectrum');parser.add_argument('--smoke-spectra-interaction',action='store_true',help='Verify zoom preservation, curve click selection and channel summary');parser.add_argument('--smoke-shift-zoom',action='store_true',help='Verify Shift-wheel changes only x on all three plot types');parser.add_argument('--startup-test',type=Path);parser.add_argument('--launch-start-seconds',type=float);args=parser.parse_args()
+    parser=argparse.ArgumentParser();parser.add_argument('--root',type=Path);parser.add_argument('--smoke-test',type=Path);parser.add_argument('--smoke-patient');parser.add_argument('--smoke-channel',action='append',default=[]);parser.add_argument('--smoke-enlarge',action='store_true',help='Verify double-click inspection of a non-electrode trace');parser.add_argument('--smoke-enlarge-channel',help='Channel name fragment for double-click verification');parser.add_argument('--smoke-notes',action='store_true',help='Verify note save and reload in the configured support database');parser.add_argument('--smoke-crop',action='store_true',help='Verify crop review and JSON export in an isolated support folder');parser.add_argument('--smoke-emg-psd',action='store_true',help='Verify EMG PSD comparisons across recordings in isolated support');parser.add_argument('--smoke-emg-filter',action='store_true',help='Verify EMG processing overlays in an isolated support folder');parser.add_argument('--smoke-sort',action='store_true',help='Apply one default sort to a smoke-test library');parser.add_argument('--smoke-features',action='store_true',help='Calculate features of the saved neuron in a smoke-test library');parser.add_argument('--smoke-feature-plot',choices=[m[0] for m in METRICS]);parser.add_argument('--smoke-spectra',action='store_true',help='Open Spectra and save its image');parser.add_argument('--smoke-notch',action='store_true',help='Verify the 60 Hz notch changes a sample spectrum');parser.add_argument('--smoke-spectra-interaction',action='store_true',help='Verify zoom preservation, curve click selection and channel summary');parser.add_argument('--smoke-shift-zoom',action='store_true',help='Verify Shift-wheel changes only x on all three plot types');parser.add_argument('--startup-test',type=Path);parser.add_argument('--launch-start-seconds',type=float);args=parser.parse_args()
     imports_ready=time.perf_counter()
     app=QApplication(sys.argv[:1]);theme.apply(app)
     application_ready=time.perf_counter()
@@ -1203,9 +1214,9 @@ def main():
         startup_timer=QTimer(app,interval=10);startup_timer.timeout.connect(startup_check);startup_timer.start()
         QTimer.singleShot(60000,lambda:app.exit(2))
     if args.smoke_test:
-        smoke_channels_applied=False;smoke_sort_applied=False;smoke_enlarge_report=None;smoke_notes_report=None;smoke_notch_report=None;smoke_spectra_report=None;smoke_shift_report=None;smoke_crop_report=None;smoke_crop_stage=0
+        smoke_channels_applied=False;smoke_sort_applied=False;smoke_enlarge_report=None;smoke_notes_report=None;smoke_notch_report=None;smoke_spectra_report=None;smoke_shift_report=None;smoke_crop_report=None;smoke_crop_stage=0;smoke_emg_stage=0;smoke_emg_report=None;smoke_psd_stage=0;smoke_psd_report=None
         def check():
-            nonlocal smoke_channels_applied,smoke_sort_applied,smoke_enlarge_report,smoke_notes_report,smoke_notch_report,smoke_spectra_report,smoke_shift_report,smoke_crop_report,smoke_crop_stage
+            nonlocal smoke_channels_applied,smoke_sort_applied,smoke_enlarge_report,smoke_notes_report,smoke_notch_report,smoke_spectra_report,smoke_shift_report,smoke_crop_report,smoke_crop_stage,smoke_emg_stage,smoke_emg_report,smoke_psd_stage,smoke_psd_report
             if w.catalog and not w.patient:
                 name=next((p for p in w.catalog if args.smoke_patient and p.startswith(args.smoke_patient)),next(iter(w.catalog)));w.open_patient(name);return
             if not w.ready and not w.error:return
@@ -1221,6 +1232,91 @@ def main():
                         if channel is None:w.error=f'Channel not found: {name}';break
                         if channel.key not in {c.key for c in w.selected_channels}:w.toggle_channel(channel.key,True)
                     if not w.error:return
+            if args.smoke_emg_filter and smoke_emg_stage<3 and not w.error:
+                if smoke_emg_stage==0:
+                    w.open_crop_data();dialog=w.crop_dialog
+                    if dialog is None or not dialog.emg_panels:w.error='No EMG channels for processing verification'
+                    else:
+                        dialog.emg_filter.setChecked(True);smoke_emg_stage=1;return
+                else:
+                    dialog=w.crop_dialog;panels=list(dialog.emg_panels.values())
+                    busy=dialog.emg_filter_timer.isActive() or any(
+                        p.load_status.isVisible() and p.load_status.text() in ('Processing EMG…','Loading trace…') for p in panels)
+                    if busy or not dialog.traces_ready:return
+                    if smoke_emg_stage==1:
+                        rows=[]
+                        for panel in panels:
+                            raw=panel.curves;derived=panel.processed_curves
+                            aligned=bool(raw and derived and len(derived)==3*len(raw) and all(
+                                np.array_equal(curve.getOriginalDataset()[0],derived[3*i].getOriginalDataset()[0])
+                                for i,curve in enumerate(raw)))
+                            nonnegative=bool(derived and all(np.isfinite(curve.getOriginalDataset()[1]).all() and
+                                (curve.getOriginalDataset()[1]>=0).all() for i,curve in enumerate(derived) if i%3 in (1,2)))
+                            rows.append({'channel':panel.channel.name,'sampling_rate':panel.channel.fs,
+                                'overlays':len(derived),'aligned':aligned,'nonnegative_envelope_and_rms':nonnegative,
+                                'warning':panel.load_status.text()})
+                        smoke_emg_report={'low_hz':dialog.emg_low.value(),'high_hz':dialog.emg_high.value(),
+                            'rms_window_ms':dialog.emg_rms_window.value(),'rms_source':'hilbert_envelope',
+                            'center_raw':dialog.emg_center_raw.isChecked(),'channels':rows}
+                        if not all(row['aligned'] and row['nonnegative_envelope_and_rms'] for row in rows):
+                            w.error=f'EMG processing verification failed: {smoke_emg_report}'
+                        jobs_revision=dialog.emg_revision
+                        for name,check in dialog.emg_trace_checks.items():check.setChecked(name=='rms')
+                        rms_only=all(not any(c.isVisible() for c in panel.curves) and
+                            all(c.isVisible()==(c.emg_trace_kind=='rms') for c in panel.processed_curves) for panel in panels)
+                        for check in dialog.emg_trace_checks.values():check.setChecked(False)
+                        all_hidden=all(not c.isVisible() for panel in panels for c in (*panel.curves,*panel.processed_curves))
+                        for check in dialog.emg_trace_checks.values():check.setChecked(True)
+                        smoke_emg_report['independent_visibility']=bool(rms_only and all_hidden and dialog.emg_revision==jobs_revision and
+                            all(c.isVisible() for panel in panels for c in (*panel.curves,*panel.processed_curves)))
+                        if not smoke_emg_report['independent_visibility']:w.error='EMG visibility controls failed'
+                        dialog.grab().save(str(args.smoke_test.with_name(args.smoke_test.stem+'-emg.png')))
+                        dialog.emg_filter.setChecked(False);smoke_emg_stage=2;return
+                    else:
+                        smoke_emg_report['raw_only_restored']=all(panel.curves and not panel.processed_curves for panel in panels)
+                        if not smoke_emg_report['raw_only_restored']:w.error='EMG overlays remained after unchecking Filter EMG'
+                        smoke_emg_stage=3;dialog.close()
+            if args.smoke_emg_psd and smoke_psd_stage<3 and not w.error:
+                if smoke_psd_stage==0:
+                    w.open_crop_data();dialog=w.crop_dialog
+                    if dialog is None or not dialog.emg_panels:w.error='No EMG channels for PSD verification'
+                    elif not dialog.traces_ready:return
+                    else:
+                        dialog.emg_psd_select.setChecked(True)
+                        panels=list(dialog.emg_panels.values())
+                        for panel in panels[:2]:
+                            low,high=panel.trace();panel.drag(low+.1*(high-low),low+.8*(high-low),True)
+                        if w.emg_psd_dialog is None:w.error='PSD selection did not open a comparison window'
+                        elif not dialog.next_recording_button.isEnabled():w.error='No next recording for PSD verification'
+                        else:
+                            dialog.next_recording_button.click();smoke_psd_stage=1;return
+                else:
+                    dialog=w.crop_dialog;comparison=w.emg_psd_dialog
+                    if dialog.pending_patient is not None or not dialog.traces_ready:return
+                    if smoke_psd_stage==1:
+                        panel=next(iter(dialog.emg_panels.values()))
+                        low,high=panel.trace();panel.drag(low+.2*(high-low),low+.9*(high-low),True)
+                        smoke_psd_stage=2;return
+                    if comparison.active is not None or comparison.queue:return
+                    entries=list(comparison.entries.values())
+                    results_ok=bool(len(entries)==3 and all(entry['result'] is not None and
+                        set(entry['result']['powers'])=={'raw','bandpass','envelope','rms'} and
+                        all(np.isfinite(power).all() and (power>=0).all() for power in entry['result']['powers'].values())
+                        for entry in entries))
+                    all_curves=len(comparison.plot.listDataItems())==6
+                    for name,check in comparison.stage_checks.items():check.setChecked(name=='rms')
+                    rms_curves=len(comparison.plot.listDataItems())==3
+                    comparison.grab().save(str(args.smoke_test.with_name(args.smoke_test.stem+'-psd.png')))
+                    labels=[entry['label'] for entry in entries]
+                    comparison.close()
+                    cleared=not comparison.entries and not comparison.queue and not comparison.plot.listDataItems()
+                    dialog.emg_psd_button.click()
+                    reopened_empty=w.emg_psd_dialog is comparison and comparison.isVisible() and not comparison.entries
+                    smoke_psd_report={'segments':len(entries),'all_stages_valid':results_ok,'raw_and_bandpass_curves':all_curves,
+                        'independent_stage_visibility':rms_curves,'cleared_on_close':cleared,'window_reopened_empty':reopened_empty,
+                        'labels':labels}
+                    if not all((results_ok,all_curves,rms_curves,cleared,reopened_empty)):w.error=f'PSD verification failed: {smoke_psd_report}'
+                    smoke_psd_stage=3;comparison.close();dialog.close()
             if args.smoke_crop and smoke_crop_stage<3 and not w.error:
                 from crop_data import CropStore
                 if smoke_crop_stage==0:
@@ -1511,6 +1607,8 @@ def main():
                           channel_label_error=w.label_error,spectra_curves=len(w.spectrum_dialog.plot.listDataItems()) if w.spectrum_dialog else None)
             report.update(span_locked=w.span_editor.locked,span_regions=len(w.span_editor.regions),span={'start':span.start,'end':span.end} if span else None)
             report.update(sorting_total=w.sort_total.text(),sorted_recordings=len(w.sort_progress),patient_rows=[w.tree.topLevelItem(i).text(0) for i in range(w.tree.topLevelItemCount())],sorted_channels=len(w.spike_results),sorted_spikes=sum(len(r.spike_times) for r in w.spike_results.values()),all_detected_spikes=sum(len(r.times) for r in w.spike_results.values()),enlarged_recording=smoke_enlarge_report,neuron_notes=smoke_notes_report,notch=smoke_notch_report,spectra_interaction=smoke_spectra_report,shift_zoom=smoke_shift_report,crop_review=smoke_crop_report)
+            report['emg_processing']=smoke_emg_report
+            report['emg_psd']=smoke_psd_report
             report['feature_button_enabled']=w.feature_button.isEnabled()
             report['hemisphere']=hemispheres.export_fields(w.recording_hemisphere(w.view)) if w.view else None
             parent=next((w.tree.topLevelItem(i) for i in range(w.tree.topLevelItemCount()) if w.tree.topLevelItem(i).data(0,Qt.UserRole)==('patient',w.patient)),None)
