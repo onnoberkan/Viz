@@ -1,4 +1,4 @@
-"""A centered one-second Hilbert-envelope power trace in an adjustable frequency band."""
+"""A centered one-second bandpassed-EMG power trace in an adjustable frequency band."""
 import math
 import numpy as np
 from scipy.signal import get_window, oaconvolve
@@ -25,7 +25,7 @@ def band_weights(fs, size, low=1., high=10.):
     return weights
 
 
-def envelope_band_power(x, envelope, fs, cancelled=lambda:False, low=1., high=10.):
+def sliding_band_power(x, signal, fs, cancelled=lambda:False, low=1., high=10.):
     """Native-sample sliding Hann periodograms, integrated over exactly low–high Hz.
 
     Equivalent to scipy.signal.periodogram(window, fs, window='hann',
@@ -34,16 +34,16 @@ def envelope_band_power(x, envelope, fs, cancelled=lambda:False, low=1., high=10
     no full spectrogram, temporal downsampling or gap interpolation is used.
     Missing full windows, including the first/last 0.5 s of a run, remain NaN.
     """
-    x=np.asarray(x,dtype=float);envelope=np.asarray(envelope,dtype=float)
+    x=np.asarray(x,dtype=float);signal=np.asarray(signal,dtype=float)
     if not math.isfinite(fs) or fs<=0:raise ValueError('Invalid EMG sampling rate.')
-    if x.ndim!=1 or x.shape!=envelope.shape or not np.isfinite(envelope).all():
+    if x.ndim!=1 or x.shape!=signal.shape or not np.isfinite(signal).all():
         raise ValueError('Power requires matching, finite, one-dimensional samples.')
     size=max(4,round(fs));weights=band_weights(fs,size,low,high)
     result=np.full(len(x),np.nan)
     if len(x)<size:return result
     taper=get_window('hann',size,fftbins=True);normalizer=fs*np.sum(taper*taper)
     # A constant shift cancels in local detrending and improves cumulative-sum accuracy.
-    values=envelope-envelope.mean()
+    values=signal-signal.mean()
     cumulative=np.r_[0.,np.cumsum(values,dtype=float)]
     means=(cumulative[size:]-cumulative[:-size])/size
     total=np.zeros(len(means));samples=np.arange(size,dtype=float)
@@ -58,28 +58,3 @@ def envelope_band_power(x, envelope, fs, cancelled=lambda:False, low=1., high=10
     result[centers[valid]]=np.maximum(0.,total[valid])
     if cancelled():raise InterruptedError('EMG power calculation cancelled')
     return result
-
-
-def normalize_recording_power(pieces, fs, cancelled=lambda:False):
-    """Normalize by the integral of the whole-recording mean sliding-window PSD, minus 1.
-
-    Spectral integration and averaging commute: averaging the absolute local
-    band powers equals integrating the mean PSD of every valid native-center
-    one-second Hann window. This is a maximally overlapping Welch estimate,
-    without constructing its full spectrogram. Weight runs by valid window count.
-    `pieces` must cover the whole recording, before cropping. Never join gaps.
-    """
-    total=0.;count=0;peak=0.
-    for piece in pieces:
-        if cancelled():raise InterruptedError('EMG power normalization cancelled')
-        envelope=piece['envelope'];peak=max(peak,float(np.max(np.abs(envelope),initial=0.)))
-        power=piece['power'];valid=np.isfinite(power)
-        total+=float(np.sum(power[valid]));count+=int(valid.sum())
-    reference=total/count if count else 0.
-    warnings=[]
-    if not math.isfinite(reference) or reference<=(100*np.finfo(float).eps*max(peak,1.))**2:
-        warnings.append('Whole-recording envelope power in the selected frequency range is zero, negligible or unavailable; normalized power cannot be shown.')
-        for piece in pieces:piece['power'][:]=np.nan
-        return None,warnings
-    for piece in pieces:piece['power']=piece['power']/reference-1.
-    return reference,warnings

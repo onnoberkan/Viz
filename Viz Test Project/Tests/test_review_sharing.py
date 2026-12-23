@@ -113,10 +113,10 @@ class ReviewSharingTests(unittest.TestCase):
             context.start()
             self.addCleanup(context.stop)
 
-    def export(self):
+    def export(self, version='3.6.0', build='83'):
         with patch('crop_data.CropStore.export_document', return_value=json.loads(packed(self.summary))):
             return export_review(self.directory / 'good_channels.json', self.database, self.root,
-                                 {'UCSF_160': [self.path]}, version='3.6.0', build='83', data_dir=self.data)
+                                 {'UCSF_160': [self.path]}, version=version, build=build, data_dir=self.data)
 
     def view(self, root):
         path = root / self.relative
@@ -227,6 +227,82 @@ class ReviewSharingTests(unittest.TestCase):
                 key=tuple(json.loads(self.channel)), fs=20000.), SpanStore(flags).load(view)))
         finally:
             flags.close()
+
+    def set_legacy_movements(self):
+        self.emg_key=packed(['EMG',8,1000,1,1])
+        self.legacy_intervals=[[0,1,'rest'],[1,2,'voluntary'],[2,4,'sustained'],[8,12,'sustained']]
+        self.legacy_marks=packed({self.emg_key:self.legacy_intervals})
+        with sqlite3.connect(self.database) as connection:
+            connection.execute('UPDATE crop_reviews SET tremors=?',(self.legacy_marks,))
+        self.original_hash=file_hash(self.database)
+
+    def test_legacy_categories_load_as_voluntary_without_rewriting_database(self):
+        from crop_data import CropStore,SPAN_TYPES,clipped_intervals
+        from recording_spans import RecordingSpan
+        self.set_legacy_movements();flags=RecordingFlags(self.root);flags.path=self.database
+        try:
+            review=CropStore(flags).load(self.view(self.root))
+            expected=[[0,1,'rest'],[1,2,'voluntary'],[2,4,'voluntary'],[8,12,'voluntary']]
+            self.assertEqual(review.tremors[self.emg_key],expected)
+            self.assertEqual(set(SPAN_TYPES),{'rest','tremor','voluntary'})
+            self.assertEqual(clipped_intervals(self.legacy_intervals,RecordingSpan(1,10)),
+                             [[1.,2.,'voluntary'],[2.,4.,'voluntary'],[8.,10.,'voluntary']])
+            self.assertEqual(self.legacy_intervals[2],[2,4,'sustained'])
+            self.assertEqual(file_hash(self.database),self.original_hash)
+            # Production export builds its summary on a disposable database snapshot.
+            import shutil
+            snapshot=self.directory/'summary-copy.db';shutil.copyfile(self.database,snapshot)
+            summary_flags=RecordingFlags(self.root);summary_flags.path=snapshot
+            self.addCleanup(summary_flags.close)
+            # Summary export reads rows directly rather than using CropStore.load.
+            summary_view=self.view(self.root);summary_view.sources[0].definitions={}
+            with patch('crop_data.reader.recordings',return_value=([summary_view],[])), \
+                 patch('crop_data.reader.channel_options',return_value=[]), \
+                 patch('crop_data.reader.index_file',return_value=SimpleNamespace(definitions={})):
+                document=CropStore(summary_flags).export_document({'UCSF_160':[self.path]})
+            spans=document['recordings'][0]['emg_spans'][0]['spans']
+            self.assertEqual(spans,[{'start':1.,'end':2.,'type':'voluntary'},
+                                    {'start':2.,'end':4.,'type':'voluntary'},
+                                    {'start':8.,'end':10.,'type':'voluntary'}])
+        finally:flags.close()
+        self.assert_unchanged()
+
+    def test_new_export_merges_backup_labels_and_preserves_input_rows(self):
+        self.set_legacy_movements();result=self.export(version='3.7.9',build='94')
+        document=json.loads(Path(result['path']).read_text())
+        columns=document['manifest']['tables']['crop_reviews']['columns']
+        row=next(r['values'] for r in document['review_rows'] if r['table']=='crop_reviews')
+        expected=[[0,1,'rest'],[1,2,'voluntary'],[2,4,'voluntary'],[8,12,'voluntary']]
+        self.assertEqual(json.loads(row[columns.index('tremors')])[self.emg_key],expected)
+        restored=import_review(result['path'],self.other,self.support)
+        with sqlite3.connect(Path(restored['workspace'])/'Data/recording_flags.db') as connection:
+            marks=json.loads(connection.execute('SELECT tremors FROM crop_reviews').fetchone()[0])
+            self.assertEqual(marks[self.emg_key],expected)
+            self.assertEqual(connection.execute('SELECT note FROM neuron_notes').fetchone()[0],self.comment)
+            self.assertEqual(connection.execute('SELECT reviewed_at FROM unit_acceptance').fetchone()[0],'reviewed')
+        self.assert_unchanged()
+
+    def test_older_separate_category_json_imports_as_one_category_without_file_edits(self):
+        from crop_data import CropStore
+        self.set_legacy_movements()
+        self.summary['recordings'][0]['emg_spans']=[{'channel':'EMG','channel_key':json.loads(self.emg_key),
+            'spans':[{'start':a,'end':b,'type':kind} for a,b,kind in self.legacy_intervals]}]
+        # Generate a valid old-format share using its original labels/checksums.
+        with patch('review_sharing.export_annotation_row',side_effect=lambda table,columns,row:row):
+            old=self.export(version='3.7.8',build='93')
+        old_path=Path(old['path']);old_hash=file_hash(old_path)
+        restored=import_review(old_path,self.other,self.support)
+        flags=RecordingFlags(self.other);flags.path=Path(restored['workspace'])/'Data/recording_flags.db'
+        try:
+            review=CropStore(flags).load(self.view(self.other))
+            self.assertEqual([row[2] for row in review.tremors[self.emg_key]],['rest','voluntary','voluntary','voluntary'])
+            self.assertEqual([row[:2] for row in review.tremors[self.emg_key]],[[0,1],[1,2],[2,4],[8,12]])
+            self.assertEqual(NeuronNotes(flags).load(self.view(self.other)),self.comment)
+        finally:flags.close()
+        newer=self.export(version='3.7.9',build='94')
+        self.assertNotEqual(newer['path'],str(old_path))
+        self.assertEqual(file_hash(old_path),old_hash)
+        self.assert_unchanged()
 
     def test_source_archive_contains_only_source_and_build_instructions(self):
         import zipfile

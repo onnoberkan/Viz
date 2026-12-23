@@ -1,6 +1,6 @@
 """Stream complete review exports without loading spike-sort archives into memory.
 
-The JSON contains ordinary analysis records and a lossless, typed SQLite row backup.
+The JSON contains ordinary analysis records and a typed SQLite row backup with current category labels.
 Only application-owned schema is used on import; supplied SQL is never executed.
 """
 
@@ -185,6 +185,16 @@ def decode_row(values):
     return result
 
 
+def export_annotation_row(table, columns, row):
+    """New shares use the current EMG label while keeping original files and rows untouched."""
+    if table=='crop_reviews' and 'tremors' in columns:
+        from crop_data import canonical_tremors
+        index=columns.index('tremors');original=json.loads(row[index]);merged=canonical_tremors(original)
+        if original!=merged:
+            row=list(row);row[index]=json.dumps(merged,ensure_ascii=False)
+    return row
+
+
 def export_review(target, database, root, catalog, *, version, build, data_dir,
                   range_overrides=(), progress=lambda message: None, cancelled=lambda: False):
     """Take a consistent snapshot, then stream every saved row into one JSON."""
@@ -228,14 +238,14 @@ def export_review(target, database, root, catalog, *, version, build, data_dir,
                     columns = ','.join(f'"{name}"' for name in spec['columns'])
                     for row in connection.execute(f'SELECT {columns} FROM "{table}" ORDER BY rowid'):
                         check(cancelled)
-                        line = packed({'table': table, 'values': encode_row(row)})
+                        line = packed({'table': table, 'values': encode_row(export_annotation_row(table,spec['columns'],row))})
                         digest.update((line + '\n').encode())
                         output.write(('' if first else '\n,') + line)
                         first = False
                     checksums['tables'][table] = digest.hexdigest()
                 output.write(('\n' if not first else '') + '],\n')
                 # Summary helpers may carry forward legacy choices. They operate
-                # only on the disposable snapshot, after its exact rows were archived.
+                # only on the disposable snapshot, after its annotation rows were archived.
                 progress('Building the analysis summary and including neuron comments…')
                 flags = RecordingFlags(root)
                 flags.path = snapshot

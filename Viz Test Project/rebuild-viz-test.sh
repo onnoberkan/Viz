@@ -46,8 +46,8 @@ if [[ -e "$app_path" ]]; then
   rm -rf "$app_path"
 fi
 ditto "$build_dir/dist/Viz Test.app" "$app_path"
-/usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 3.7.8' "$app_path/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c 'Add :CFBundleVersion string 93' "$app_path/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 3.7.12' "$app_path/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c 'Add :CFBundleVersion string 97' "$app_path/Contents/Info.plist"
 codesign --force --deep --sign - "$app_path"
 rm -rf "$build_dir/dist"
 print "Built $app_path"

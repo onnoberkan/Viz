@@ -43,10 +43,25 @@ def use_selected_cluster(review, saved, revision, count=1000):
 
 # An EMG span is saved as [start, end, type]. Spans saved before types existed are [start, end].
 SPAN_TYPES = {'rest': 'Rest', 'tremor': 'Involuntary movement (tremor)',
-              'voluntary': 'Voluntary movement', 'sustained': 'Sustained muscle contraction'}
+              'voluntary': 'Voluntary movement'}
+
+
+def canonical_span_type(kind):
+    """Earlier review files used a separate sustained-contraction category."""
+    return 'voluntary' if kind=='sustained' else kind
+
+
+def canonical_intervals(intervals):
+    """Map category aliases without merging spans, changing times, or mutating input."""
+    return [[a,b,*[canonical_span_type(kind) for kind in kinds]] for a,b,*kinds in intervals]
+
+
+def canonical_tremors(tremors):
+    return {channel:canonical_intervals(intervals) for channel,intervals in tremors.items()}
 
 
 def clipped_intervals(intervals, span):
+    intervals=canonical_intervals(intervals)
     if span is None:
         return [list(pair) for pair in intervals]
     return [[max(float(a), span.start), min(float(b), span.end), *kind] for a, b, *kind in intervals
@@ -141,7 +156,7 @@ class CropStore:
         span = RecordingSpan(start, end) if start is not None and end is not None else None
         if span is not None:span.validate(view.duration)
         review=CropReview(channel,span,int(count),selected,selected_count,basis,revision,
-                          json.loads(tremors),json.loads(good),
+                          canonical_tremors(json.loads(tremors)),json.loads(good),
                           requested if requested is not None else (1000 if basis not in ('whole_recording','span') else None))
         if basis=='all_detected' and channel:
             try:
@@ -165,7 +180,8 @@ class CropStore:
             if not isinstance(review.requested_spikes,int) or review.requested_spikes<2:
                 raise ValueError('Choose at least 2 spikes for a crop.')
         if review.crop is not None:review.crop.validate(view.duration)
-        for intervals in review.tremors.values():
+        tremors=canonical_tremors(review.tremors)
+        for intervals in tremors.values():
             for start, end, *kind in intervals:
                 if kind and (len(kind)>1 or kind[0] not in SPAN_TYPES):raise ValueError('Unknown EMG span type.')
                 RecordingSpan(float(start), float(end)).validate(view.duration)
@@ -174,7 +190,7 @@ class CropStore:
                 review.crop.start if review.crop else None,review.crop.end if review.crop else None,
                 review.detected_spikes,review.selected_cluster,review.selected_cluster_spikes,
                 review.crop_basis,review.sort_updated_at,
-                json.dumps(review.tremors,ensure_ascii=False),json.dumps(review.good_ecog,ensure_ascii=False),review.requested_spikes)
+                json.dumps(tremors,ensure_ascii=False),json.dumps(review.good_ecog,ensure_ascii=False),review.requested_spikes)
         with self.flags.connect() as connection:
             self.ensure(connection)
             connection.execute('''INSERT INTO crop_reviews

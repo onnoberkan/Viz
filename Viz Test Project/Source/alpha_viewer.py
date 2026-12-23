@@ -7,8 +7,8 @@ import sqlite3
 import sys
 import time
 APP_STARTED = time.perf_counter()
-VERSION = '3.7.8'
-BUILD = '93'
+VERSION = '3.7.12'
+BUILD = '97'
 import numpy as np
 from PySide6.QtCore import Qt, QObject, Signal, QRunnable, QThreadPool, QTimer, QEvent
 from PySide6.QtGui import QColor, QBrush, QIcon, QPixmap, QPainter
@@ -22,6 +22,7 @@ import theme
 import patient_targets
 import hemispheres
 import library_paths
+from gui_lifetime import install_gui_garbage_collection
 from recording_flags import RecordingFlags
 from crop_data import CropStore
 from channel_roles import ChannelRoleStore, is_plx, role_for
@@ -127,7 +128,8 @@ class HeightGrip(QWidget):
 
 class Viewer(QMainWindow):
     def __init__(self,root):
-        super().__init__();self.root=Path(root);self.pool=QThreadPool(self);self.pool.setMaxThreadCount(2)
+        super().__init__();install_gui_garbage_collection()
+        self.root=Path(root);self.pool=QThreadPool(self);self.pool.setMaxThreadCount(2)
         self.quality_pool=QThreadPool(self);self.quality_pool.setMaxThreadCount(1)
         self.revisions={};self.callbacks={};self.catalog={};self.views=[];self.view=None;self.patient=None;self.loaded=[];self.ready=False;self.error='';self.issues=[]
         self.source_cache=None;self.wave_cache=None;self.trace_cache=OrderedDict();self.trace_cache_bytes=0;self.catalog_loaded=False
@@ -1180,9 +1182,9 @@ def default_root():
     return Path(__file__).resolve().parents[2]
 
 def main():
-    parser=argparse.ArgumentParser();parser.add_argument('--root',type=Path);parser.add_argument('--smoke-test',type=Path);parser.add_argument('--smoke-patient');parser.add_argument('--smoke-channel',action='append',default=[]);parser.add_argument('--smoke-enlarge',action='store_true',help='Verify double-click inspection of a non-electrode trace');parser.add_argument('--smoke-enlarge-channel',help='Channel name fragment for double-click verification');parser.add_argument('--smoke-notes',action='store_true',help='Verify note save and reload in the configured support database');parser.add_argument('--smoke-crop',action='store_true',help='Verify crop review and JSON export in an isolated support folder');parser.add_argument('--smoke-emg-power',action='store_true',help='Verify native-time normalized EMG band power in isolated support');parser.add_argument('--smoke-emg-psd',action='store_true',help='Verify EMG PSD comparisons across recordings in isolated support');parser.add_argument('--smoke-emg-filter',action='store_true',help='Verify EMG processing overlays in an isolated support folder');parser.add_argument('--smoke-sort',action='store_true',help='Apply one default sort to a smoke-test library');parser.add_argument('--smoke-features',action='store_true',help='Calculate features of the saved neuron in a smoke-test library');parser.add_argument('--smoke-feature-plot',choices=[m[0] for m in METRICS]);parser.add_argument('--smoke-spectra',action='store_true',help='Open Spectra and save its image');parser.add_argument('--smoke-notch',action='store_true',help='Verify the 60 Hz notch changes a sample spectrum');parser.add_argument('--smoke-spectra-interaction',action='store_true',help='Verify zoom preservation, curve click selection and channel summary');parser.add_argument('--smoke-shift-zoom',action='store_true',help='Verify Shift-wheel changes only x on all three plot types');parser.add_argument('--startup-test',type=Path);parser.add_argument('--launch-start-seconds',type=float);args=parser.parse_args()
+    parser=argparse.ArgumentParser();parser.add_argument('--root',type=Path);parser.add_argument('--smoke-test',type=Path);parser.add_argument('--smoke-patient');parser.add_argument('--smoke-channel',action='append',default=[]);parser.add_argument('--smoke-enlarge',action='store_true',help='Verify double-click inspection of a non-electrode trace');parser.add_argument('--smoke-enlarge-channel',help='Channel name fragment for double-click verification');parser.add_argument('--smoke-notes',action='store_true',help='Verify note save and reload in the configured support database');parser.add_argument('--smoke-crop',action='store_true',help='Verify crop review and JSON export in an isolated support folder');parser.add_argument('--smoke-emg-power',action='store_true',help='Verify native-time absolute EMG band power in isolated support');parser.add_argument('--smoke-emg-psd',action='store_true',help='Verify EMG PSD comparisons across recordings in isolated support');parser.add_argument('--smoke-emg-filter',action='store_true',help='Verify EMG processing overlays in an isolated support folder');parser.add_argument('--smoke-sort',action='store_true',help='Apply one default sort to a smoke-test library');parser.add_argument('--smoke-features',action='store_true',help='Calculate features of the saved neuron in a smoke-test library');parser.add_argument('--smoke-feature-plot',choices=[m[0] for m in METRICS]);parser.add_argument('--smoke-spectra',action='store_true',help='Open Spectra and save its image');parser.add_argument('--smoke-notch',action='store_true',help='Verify the 60 Hz notch changes a sample spectrum');parser.add_argument('--smoke-spectra-interaction',action='store_true',help='Verify zoom preservation, curve click selection and channel summary');parser.add_argument('--smoke-shift-zoom',action='store_true',help='Verify Shift-wheel changes only x on all three plot types');parser.add_argument('--startup-test',type=Path);parser.add_argument('--launch-start-seconds',type=float);args=parser.parse_args()
     imports_ready=time.perf_counter()
-    app=QApplication(sys.argv[:1]);theme.apply(app)
+    app=QApplication(sys.argv[:1]);install_gui_garbage_collection();theme.apply(app)
     application_ready=time.perf_counter()
     root=args.root or default_root()
     if not args.root and os.environ.get('VIZ_TEST_SUPPORT'):
@@ -1295,9 +1297,9 @@ def main():
                         rows.append({'channel':panel.channel.name,'power_curves':len(arrays),
                             'finite_samples':sum(len(y) for x,y in finite),
                             'within_recording_edges':all(np.all((x>=.5-1e-9)&(x<=dialog.view.duration-.5+1e-9)) for x,y in finite),
-                            'normalized_at_least_minus_one':all(np.all(y>=-1-1e-10) for x,y in finite),
+                            'nonnegative_power':all(np.all(y>=0) for x,y in finite),
                             'independent_visible_scale':panel.power_view.isVisible() and panel.plot.getAxis('right').isVisible(),
-                            'reference':panel.plot.getAxis('right').toolTip()})
+                            'power_units':panel.plot.getAxis('right').labelUnits,'method':panel.plot.getAxis('right').toolTip()})
                     from PySide6.QtCore import QPointF,QPoint
                     from PySide6.QtGui import QMouseEvent
                     heights=[panel.plot.height() for panel in panels]
@@ -1317,10 +1319,17 @@ def main():
                     dialog.emg_power.setChecked(True)
                     instant=bool(hidden and dialog.emg_revision==revision and not dialog.emg_filter_timer.isActive() and
                                  all(p.power_view.isVisible() for p in panels))
-                    smoke_power_report={'band_hz':[dialog.emg_power_low.value(),dialog.emg_power_high.value()],'window_seconds':1,'normalization':'local / whole-recording reference - 1',
-                        'instant_visibility_toggle':instant,'channels':rows,'height_resize':{'before':heights,'after':resized,'passed':height_ok}}
-                    if not (instant and height_ok and rows and all(row['finite_samples'] and row['within_recording_edges'] and
-                            row['normalized_at_least_minus_one'] and row['independent_visible_scale'] for row in rows)):
+                    label_types=list(dialog.kinds)
+                    label_summary=dialog.store.export_document({dialog.patient:[dialog.view.sources[0].path]},w.source_cache)
+                    exported_types=sorted({span['type'] for recording in label_summary['recordings'] for channel in recording['emg_spans']
+                        for span in channel['spans'] if span['type'] is not None})
+                    labels_ok=bool(label_types==['rest','tremor','voluntary','erase'] and 'sustained' not in exported_types and
+                        all(region.kind!='sustained' for panel in panels for region in panel.regions))
+                    smoke_power_report={'band_hz':[dialog.emg_power_low.value(),dialog.emg_power_high.value()],'window_seconds':1,'normalization':'none','units':'native amplitude units squared',
+                        'instant_visibility_toggle':instant,'channels':rows,'height_resize':{'before':heights,'after':resized,'passed':height_ok},
+                        'movement_labels':{'palette':label_types,'exported_types':exported_types,'passed':labels_ok}}
+                    if not (instant and height_ok and labels_ok and rows and all(row['finite_samples'] and row['within_recording_edges'] and
+                            row['nonnegative_power'] and row['independent_visible_scale'] for row in rows)):
                         w.error=f'EMG power verification failed: {smoke_power_report}'
                     smoke_power_stage=2;dialog.close()
             if args.smoke_emg_psd and smoke_psd_stage<3 and not w.error:

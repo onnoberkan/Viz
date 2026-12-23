@@ -106,6 +106,23 @@ class CropNavigationTests(unittest.TestCase):
         self.assertEqual(self.warnings,[])
         self.assertFalse(any(path.suffix.lower()=='.mpx' for path in self.indexed))
 
+    def test_legacy_sustained_spans_share_voluntary_display_and_palette(self):
+        intervals=[[1.,3.,'voluntary'],[5.,8.,'sustained']]
+        with self.flags.connect() as connection:
+            connection.execute('UPDATE crop_reviews SET tremors=? WHERE recording_id=?',
+                (json.dumps({self.emg_key:intervals}),self.flags.identity(self.dialog.view)[0]))
+        changes=self.flags.connect().total_changes
+        self.dialog.select_recording(0);self.complete('crop_emg')
+        panel=next(iter(self.dialog.emg_panels.values()))
+        self.assertNotIn('sustained',self.dialog.kinds)
+        self.assertEqual([r.kind for r in panel.regions],['voluntary','voluntary'])
+        self.assertEqual([list(r.getRegion()) for r in panel.regions],[[1.,3.],[5.,8.]])
+        self.assertIn('Voluntary movement 5 s',panel.title.text())
+        self.assertNotIn('Sustained',panel.title.text())
+        self.assertEqual(self.flags.connect().total_changes,changes)
+        self.assertEqual(json.loads(self.flags.connect().execute('SELECT tremors FROM crop_reviews WHERE recording_id=?',
+            (self.flags.identity(self.dialog.view)[0],)).fetchone()[0])[self.emg_key],intervals)
+
     def test_next_recording_keeps_window_and_marks_across_patients(self):
         self.assertEqual([view.label for view in self.dialog.views],['one.map','two.plx'])
         panel=next(iter(self.dialog.emg_panels.values()))
@@ -354,7 +371,7 @@ class CropNavigationTests(unittest.TestCase):
     def modulated_emg(channel,start,end,*_):
         x=start+np.arange(int(np.ceil((end-start)*channel.fs)))/channel.fs;x=x[x<end]
         depth=np.where(x<5,1.,3.)
-        return [dict(x=x,y=1200+(10+depth*np.sin(2*np.pi*5*x))*np.sin(2*np.pi*70*x))]
+        return [dict(x=x,y=1200+depth*np.sin(2*np.pi*5*x)+10*np.sin(2*np.pi*70*x))]
 
     def finish_power(self):
         self.dialog.emg_filter_timer.stop();self.dialog.load_emg(preserve_range=self.dialog.traces_ready)
@@ -362,10 +379,9 @@ class CropNavigationTests(unittest.TestCase):
             self.complete('crop_emg')
         return read
 
-    def test_power_uses_entire_recording_reference_before_crop_and_keeps_marks(self):
+    def test_power_keeps_absolute_values_after_crop_and_keeps_marks(self):
         from recording_spans import SpanStore,RecordingSpan
         from emg_processing import process_emg
-        from emg_power import normalize_recording_power
         d=self.dialog;SpanStore(self.flags).save(d.view,RecordingSpan(1,4));d.select_recording(0);self.complete('crop_emg')
         marks=CropStore(self.flags).load(d.view).tremors;changes=self.flags.connect().total_changes
         d.emg_high.setValue(200);d.emg_filter.setChecked(True);d.emg_power.setChecked(True)
@@ -374,11 +390,12 @@ class CropNavigationTests(unittest.TestCase):
         self.assertTrue(d.emg_power_ready);self.assertTrue(d.emg_power.isEnabled())
         self.assertEqual(read.call_args.args[1:3],(0.,20.))
         full,_=process_emg(self.modulated_emg(self.channel,0,20),self.channel.fs,1,200,100,include_power=True)
-        reference,_=normalize_recording_power(full,self.channel.fs)
         panel=next(iter(d.emg_panels.values()));self.assertEqual(len(panel.power_curves),1)
         x,power=panel.power_curves[0].getOriginalDataset();mask=(full[0]['x']>=1)&(full[0]['x']<4)
         np.testing.assert_allclose(power,full[0]['power'][mask],equal_nan=True)
-        self.assertLess(np.nanmedian(power),-.5) # Low-power selected span uses high-power data outside the crop too.
+        self.assertGreater(np.nanmedian(power),0.)
+        self.assertEqual(panel.plot.getAxis('right').labelText,'Power')
+        self.assertEqual(panel.plot.getAxis('right').labelUnits,'native units²')
         self.assertTrue(panel.power_view.isVisible());self.assertTrue(panel.plot.getAxis('right').isVisible())
         np.testing.assert_allclose(panel.power_view.viewRange()[0],[1.5,3.5])
         self.assertEqual(panel.power_baseline.value(),0)
@@ -392,9 +409,8 @@ class CropNavigationTests(unittest.TestCase):
         self.assertEqual(CropStore(self.flags).load(d.view).tremors,marks)
         self.assertEqual(self.flags.connect().total_changes,changes)
 
-    def test_power_range_updates_reference_and_discards_old_cache_while_hidden(self):
+    def test_power_range_updates_absolute_values_and_discards_old_cache_while_hidden(self):
         from emg_processing import process_emg
-        from emg_power import normalize_recording_power
         d=self.dialog;self.assertEqual((d.emg_power_low.value(),d.emg_power_high.value()),(1,10))
         self.assertFalse(d.emg_power_low.isEnabled())
         d.emg_high.setValue(200);d.emg_filter.setChecked(True);d.emg_power.setChecked(True);self.finish_power()
@@ -402,7 +418,6 @@ class CropNavigationTests(unittest.TestCase):
         marks=CropStore(self.flags).load(d.view).tremors;changes=self.flags.connect().total_changes
         d.emg_power_low.setValue(3);d.emg_power_high.setValue(8);self.finish_power()
         full,_=process_emg(self.modulated_emg(self.channel,0,20),self.channel.fs,1,200,100,include_power=True,power_band=(3,8))
-        normalize_recording_power(full,self.channel.fs)
         np.testing.assert_allclose(panel.power_curves[0].getOriginalDataset()[1],full[0]['power'],equal_nan=True)
         self.assertIn('3–8 Hz',panel.plot.getAxis('right').toolTip())
         np.testing.assert_allclose(panel.power_view.viewRange()[0],[3,7])
@@ -418,6 +433,27 @@ class CropNavigationTests(unittest.TestCase):
         self.assertTrue(d.emg_power_ready);self.assertIn('4–9 Hz',panel.plot.getAxis('right').toolTip())
         self.assertEqual(CropStore(self.flags).load(d.view).tremors,marks)
         self.assertEqual(self.flags.connect().total_changes,changes)
+
+    def test_absolute_power_quadruples_when_emg_amplitude_doubles(self):
+        d=self.dialog;d.emg_high.setValue(200);d.emg_filter.setChecked(True);d.emg_power.setChecked(True)
+        self.finish_power();panel=next(iter(d.emg_panels.values()))
+        original=panel.power_curves[0].getOriginalDataset()[1].copy()
+        source=self.modulated_emg
+        def doubled(*args):
+            return [{**piece,'y':1200+2*(piece['y']-1200)} for piece in source(*args)]
+        with patch.object(self,'modulated_emg',side_effect=doubled):self.finish_power()
+        np.testing.assert_allclose(panel.power_curves[0].getOriginalDataset()[1],4*original,rtol=1e-8,atol=1e-9,equal_nan=True)
+
+    def test_zero_emg_shows_zero_power_instead_of_an_unavailable_reference(self):
+        d=self.dialog;d.emg_high.setValue(200);d.emg_filter.setChecked(True);d.emg_power.setChecked(True)
+        def flat(channel,start,end,*_):
+            x=start+np.arange(int(np.ceil((end-start)*channel.fs)))/channel.fs;x=x[x<end]
+            return [dict(x=x,y=np.full(len(x),1200.))]
+        with patch.object(self,'modulated_emg',side_effect=flat):self.finish_power()
+        panel=next(iter(d.emg_panels.values()));self.assertTrue(panel.power_curves)
+        values=panel.power_curves[0].getOriginalDataset()[1];finite=np.isfinite(values)
+        self.assertTrue(finite.any());np.testing.assert_array_equal(values[finite],np.zeros(finite.sum()))
+        self.assertNotIn('reference',panel.load_status.text())
 
     def test_invalid_power_band_keeps_other_traces_and_recovers(self):
         d=self.dialog;d.emg_high.setValue(200);d.emg_filter.setChecked(True);d.emg_power.setChecked(True)

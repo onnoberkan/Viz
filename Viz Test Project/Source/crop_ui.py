@@ -11,14 +11,14 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QFil
     QLabel, QListView, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QSpinBox, QDoubleSpinBox, QSplitter, QVBoxLayout, QWidget, QScrollArea, QLayout, QSizePolicy)
 
 import alpha_reader as reader
-from crop_data import CropStore, SPAN_TYPES, use_selected_cluster
+from crop_data import CropStore, SPAN_TYPES, use_selected_cluster, canonical_span_type
 from channel_roles import ChannelRoleStore, role_for
 from recording_spans import SpanStore
 from spike_sort_ui import SpikeOverlay
 from spike_sorting import SpikeSortStore, channel_identity
 from unit_acceptance import UnitAcceptanceStore
 from emg_processing import validate_settings, context_seconds, process_emg, trim_pieces, trim_processed
-from emg_power import normalize_recording_power, validate_power_band
+from emg_power import validate_power_band
 
 
 def titled(name,detail):
@@ -129,7 +129,7 @@ class EmgHeightGrip(QWidget):
 
 class EmgPanel(TracePanel):
     """One EMG channel and its saved spans, each with a type."""
-    COLORS={'rest':(120,120,120,32),'tremor':(235,104,52,120),'voluntary':(42,120,214,105),'sustained':(27,175,122,110),'erase':(255,255,255,200)}
+    COLORS={'rest':(120,120,120,32),'tremor':(235,104,52,120),'voluntary':(42,120,214,105),'erase':(255,255,255,200)}
     def __init__(self, dialog, channel):
         self.box=SpanBox();super().__init__(dialog,channel,self.box)
         if not hasattr(dialog,'emg_plot_heights'):dialog.emg_plot_heights={}
@@ -140,9 +140,9 @@ class EmgPanel(TracePanel):
         self.processed_curves=[];self.raw_pieces=[];self.psd_preview=None;self.power_curves=[]
         self.power_view=pg.ViewBox(enableMenu=False);self.power_view.setMouseEnabled(x=False,y=False)
         self.power_view.setAcceptedMouseButtons(Qt.NoButton);self.plot.scene().addItem(self.power_view)
-        self.power_view.enableAutoRange(x=False);self.power_view.setLimits(yMin=-1,minYRange=.2)
+        self.power_view.enableAutoRange(x=False);self.power_view.setLimits(yMin=0)
         axis=self.plot.getAxis('right');axis.linkToView(self.power_view);axis.setWidth(POWER_AXIS_WIDTH)
-        axis.setLabel('Rel. power');axis.enableAutoSIPrefix(False);axis.setTextPen('#178F73')
+        axis.setLabel('Power',units='native units²');axis.enableAutoSIPrefix(False);axis.setTextPen('#178F73')
         self.power_baseline=pg.InfiniteLine(pos=0.,angle=0,pen=pg.mkPen('#178F73',style=Qt.DashLine))
         self.power_view.addItem(self.power_baseline)
         self.box.sigResized.connect(self.align_power_view)
@@ -203,7 +203,7 @@ class EmgPanel(TracePanel):
             curve.setVisible(not choices or choices[curve.emg_trace_kind].isChecked())
         self.apply_power_visibility()
 
-    def set_processing(self,pieces,warnings=(),power_reference=None,power_band=(1.,10.)):
+    def set_processing(self,pieces,warnings=(),power_band=(1.,10.)):
         self.clear_processing()
         colors={'bandpass':'#2878B5','envelope':'#9467BD','rms':'#D55E00'}
         for piece in pieces:
@@ -215,8 +215,7 @@ class EmgPanel(TracePanel):
                 curve=pg.PlotDataItem(piece['x'],piece['power'],connect='finite',pen=pg.mkPen('#178F73',width=2))
                 self.power_view.addItem(curve);self.power_curves.append(curve)
                 curve.setDownsampling(auto=True,method='peak');curve.setClipToView(True)
-        self.plot.getAxis('right').setToolTip(f'Local 1-second {power_band[0]:g}–{power_band[1]:g} Hz Hilbert-envelope power divided by the whole-recording reference, minus 1 (0 = reference).'+
-            (f' Reference: {power_reference:.6g} native amplitude units².' if power_reference is not None else ''))
+        self.plot.getAxis('right').setToolTip(f'Local 1-second {power_band[0]:g}–{power_band[1]:g} Hz bandpassed EMG PSD integral in native amplitude units². Absolute band power; zero means zero power.')
         self.power_view.enableAutoRange(axis=pg.ViewBox.YAxis)
         if pieces:
             for curve in self.curves:curve.setPen(pg.mkPen('#9AA0A9',width=1))
@@ -225,6 +224,7 @@ class EmgPanel(TracePanel):
         self.load_status.setText(' '.join(warnings));self.load_status.setVisible(bool(warnings))
 
     def make_region(self,start,end,kind=None):
+        kind=canonical_span_type(kind)
         region=pg.LinearRegionItem((start,end),bounds=(0.,self.dialog.view.duration),movable=False)
         region.kind=kind;region.saved=(start,end);self.paint(region)
         region.setZValue(-10);self.plot.addItem(region);self.regions.append(region)
@@ -476,13 +476,13 @@ class CropDialog(QDialog):
             check.toggled.connect(self.refresh_emg_visibility)
         self.emg_power=QCheckBox('Power');self.emg_power.setEnabled(False)
         self.emg_power.setStyleSheet('QCheckBox:enabled { color: #178F73; }')
-        self.emg_power.setToolTip('Centered 1-second Hilbert-envelope PSD integrated over the selected power frequency range, divided by the whole-recording reference, minus 1 (0 = reference). Mean removed before each spectrum. Right axis: 0 = reference, +1 = twice reference. No trace within 0.5 s of a run edge or across gaps.')
+        self.emg_power.setToolTip('Centered 1-second bandpassed EMG PSD integrated over the selected power frequency range. Shows absolute band power in native amplitude units². Mean removed before each spectrum; zero means zero power. No trace within 0.5 s of a run edge or across gaps.')
         self.emg_power.toggled.connect(self.request_emg_power);trace_row.addWidget(self.emg_power)
         self.emg_power_low=QDoubleSpinBox();self.emg_power_high=QDoubleSpinBox()
         for box,value,label in ((self.emg_power_low,1.,'Lower'),(self.emg_power_high,10.,'Upper')):
             box.setRange(0.,100000.);box.setDecimals(2);box.setValue(value);box.setSuffix(' Hz')
             box.setMinimumWidth(78);box.setMaximumWidth(95);box.setKeyboardTracking(False);box.setEnabled(False)
-            box.setToolTip(f'{label} frequency for the power trace and its whole-recording reference. Separate from the EMG bandpass filter. Mean removed before each PSD; the window stays 1 second.')
+            box.setToolTip(f'{label} frequency for the absolute power trace. Separate from the EMG bandpass filter. Mean removed before each PSD; the window stays 1 second.')
             box.valueChanged.connect(self.power_band_changed);trace_row.addWidget(box)
         trace_row.insertWidget(trace_row.indexOf(self.emg_power_high),QLabel('to'))
         trace_row.addStretch(1);rl.addWidget(self.emg_filter_legend)
@@ -944,10 +944,12 @@ class CropDialog(QDialog):
             result=[]
             for channel,start,end,is_emg in jobs:
                 if cancelled():raise InterruptedError('Recording, range or EMG filter changed')
-                processed=[];warnings=[];power_reference=None
+                processed=[];warnings=[]
                 try:
                     resolved=reader.resolve_channels([channel],cache,cancelled)[0]
                     padding=context_seconds(settings[0],settings[2]) if settings and is_emg else 0.
+                    # Preserve whole-run filter context and identical local PSD estimates.
+                    # No whole-recording power reference is calculated.
                     whole=bool(power_requested and settings and is_emg)
                     pieces=reader.read_channel(resolved,0. if whole else max(0.,start-padding),
                                                view.duration if whole else min(view.duration,end+padding),wave_cache)
@@ -955,21 +957,18 @@ class CropDialog(QDialog):
                     if settings and is_emg:
                         try:
                             processed,warnings=process_emg(pieces,channel.fs,*settings,cancelled=cancelled,include_power=power_requested,power_band=power_band)
-                            if power_requested:
-                                power_reference,notes=normalize_recording_power(processed,channel.fs,cancelled)
-                                warnings.extend(notes)
                             processed=trim_processed(processed,start,end)
                         except InterruptedError:raise
                         except ValueError as error:warnings=[str(error)]
-                    result.append((raw,None,processed,warnings,power_reference))
+                    result.append((raw,None,processed,warnings))
                 except InterruptedError:raise
-                except (OSError,ValueError,KeyError,TypeError) as error:result.append(([],str(error),[],[],None))
+                except (OSError,ValueError,KeyError,TypeError) as error:result.append(([],str(error),[],[]))
             return result
         def loaded(result):
             if cancelled() or self.view is not view:return
-            for panel,(pieces,error,processed,warnings,power_reference) in zip(panels,result):
+            for panel,(pieces,error,processed,warnings) in zip(panels,result):
                 panel.set_pieces(pieces,error)
-                if isinstance(panel,EmgPanel) and not error:panel.set_processing(processed,warnings,power_reference,power_band)
+                if isinstance(panel,EmgPanel) and not error:panel.set_processing(processed,warnings,power_band)
             if visible:self.match_range(None,visible)
             self.traces_ready=True;self.emg_power_ready=bool(power_requested and settings and power_band==(self.emg_power_low.value(),self.emg_power_high.value()))
         self.viewer.submit('crop_emg',load,loaded)

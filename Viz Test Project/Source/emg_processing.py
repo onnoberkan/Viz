@@ -4,7 +4,7 @@ import numpy as np
 from scipy.ndimage import uniform_filter1d
 from scipy.fft import next_fast_len
 from scipy.signal import butter, hilbert, sosfiltfilt
-from emg_power import envelope_band_power
+from emg_power import sliding_band_power
 
 
 def validate_settings(low, high, rms_ms):
@@ -32,6 +32,7 @@ def process_emg(pieces, fs, low=1., high=500., rms_ms=100., cancelled=lambda:Fal
     """Process continuous runs independently, retaining native times and amplitude units.
 
     RMS = sqrt(mean(abs(hilbert(bandpassed))**2)) over a centered moving window.
+    Power integrates the bandpassed voltage PSD, before envelope or RMS processing.
     No normalization, amplitude shift, gap interpolation or resampling is performed.
     """
     validate_settings(low,high,rms_ms)
@@ -68,7 +69,7 @@ def process_emg(pieces, fs, low=1., high=500., rms_ms=100., cancelled=lambda:Fal
         signal=dict(x=x,bandpass=filtered,envelope=envelope,rms=rms)
         if include_power:
             try:
-                signal['power']=envelope_band_power(x,envelope,fs,cancelled,low=power_band[0],high=power_band[1])
+                signal['power']=sliding_band_power(x,filtered,fs,cancelled,low=power_band[0],high=power_band[1])
                 if not np.isfinite(signal['power']).any():
                     warnings.append('No full centered 1-second window in this run; its power trace is unavailable.')
             except ValueError as error:

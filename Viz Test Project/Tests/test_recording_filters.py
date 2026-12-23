@@ -122,7 +122,7 @@ class RecordingFilterTests(unittest.TestCase):
 
     def test_typed_spans_stay_typed_and_never_overlap(self):
         review = CropReview(tremors={})
-        dialog = SimpleNamespace(review=review, view=SimpleNamespace(duration=100.), message=Mock(), save=lambda: True, locked=True, kind='voluntary',
+        dialog = SimpleNamespace(review=review, view=SimpleNamespace(duration=100.), message=Mock(), save=lambda: True, locked=True, kind='tremor',
                                  selected=None, history=[], select_span=lambda _: None, match_range=lambda *_: None,
                                  store=SimpleNamespace(effective_crop=lambda *_: RecordingSpan(0., 100.)))
         channel = SimpleNamespace(name='EMG 1', key=('EMG 1', 1, 1000., 1., 0))
@@ -130,6 +130,7 @@ class RecordingFilterTests(unittest.TestCase):
         with patch('crop_ui.channel_identity', return_value=key):
             review.tremors[key] = start = [[0., 30., 'rest'], [30., 100., 'sustained']]
             panel = EmgPanel(dialog, channel)
+            self.assertEqual([r.kind for r in panel.regions],['rest','voluntary'])
             for locked in (True, False):
                 dialog.locked = locked
                 panel.refresh()
@@ -139,27 +140,27 @@ class RecordingFilterTests(unittest.TestCase):
             panel.drag(40., 50., False)
             self.assertEqual(review.tremors[key], start)
             panel.drag(60., 40., True)
-            self.assertEqual(review.tremors[key], [[0., 30., 'rest'], [30., 40., 'sustained'],
-                                                   [40., 60., 'voluntary'], [60., 100., 'sustained']])
+            self.assertEqual(review.tremors[key], [[0., 30., 'rest'], [30., 40., 'voluntary'],
+                                                   [40., 60., 'tremor'], [60., 100., 'voluntary']])
             panel.refresh()
-            panel.mark(55., 70., 'voluntary')
-            self.assertEqual(review.tremors[key][2:], [[40., 70., 'voluntary'], [70., 100., 'sustained']])
+            panel.mark(55., 70., 'tremor')
+            self.assertEqual(review.tremors[key][2:], [[40., 70., 'tremor'], [70., 100., 'voluntary']])
             panel.mark(80., 90., 'erase')
-            self.assertEqual(review.tremors[key][3:], [[70., 80., 'sustained'], [90., 100., 'sustained']])
+            self.assertEqual(review.tremors[key][3:], [[70., 80., 'voluntary'], [90., 100., 'voluntary']])
             panel.refresh()
             next(r for r in panel.regions if r.kind == 'rest').setRegion((0., 20.))
-            self.assertEqual(review.tremors[key][:2], [[0., 20., 'rest'], [20., 40., 'sustained']])
+            self.assertEqual(review.tremors[key][:2], [[0., 20., 'rest'], [20., 40., 'voluntary']])
             panel.refresh()
             # A movement span of the chosen type moves when dragged, and its neighbors close up behind it.
             panel.drag(50., 45., True)
-            self.assertEqual(review.tremors[key][1:4], [[20., 35., 'sustained'], [35., 65., 'voluntary'], [65., 80., 'sustained']])
+            self.assertEqual(review.tremors[key][1:4], [[20., 35., 'voluntary'], [35., 65., 'tremor'], [65., 80., 'voluntary']])
             panel.refresh()
             panel.drag(50., 25., True)
-            self.assertEqual(review.tremors[key][:3], [[0., 10., 'rest'], [10., 40., 'voluntary'], [40., 80., 'sustained']])
+            self.assertEqual(review.tremors[key][:3], [[0., 10., 'rest'], [10., 40., 'tremor'], [40., 80., 'voluntary']])
             self.assertEqual(len(dialog.history), 6)
             while dialog.history:
                 dialog.history[-1][0].restore(dialog.history.pop()[1])
-            self.assertEqual(review.tremors[key], start)
+            self.assertEqual(review.tremors[key], [[0.,30.,'rest'],[30.,100.,'voluntary']])
             # Rest is under everything: a removed span goes back to it, and only Erase leaves a gap.
             review.tremors[key] = [[0., 100., 'rest']]
             panel = EmgPanel(dialog, channel)
