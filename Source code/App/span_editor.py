@@ -1,8 +1,9 @@
 import sqlite3
 
 from PySide6.QtCore import Signal
-from PySide6.QtWidgets import QToolButton, QMessageBox
+from PySide6.QtWidgets import QToolButton
 
+import in_window
 from recording_spans import RecordingSpan, SpanStore
 
 
@@ -18,6 +19,7 @@ class SpanEditor(QToolButton):
         self.load_error = False
         self.plots = []
         self.regions = []
+        self.may_unlock = lambda: True
         self.clicked.connect(self.toggle_lock)
         self.hide()
 
@@ -32,7 +34,7 @@ class SpanEditor(QToolButton):
             self.span = self.store.load(view);self.saved = self.span
         except (OSError, sqlite3.Error, ValueError, TypeError) as error:
             self.load_error = True
-            QMessageBox.warning(self, 'Cannot load span', f'Could not read the saved span from {flags.path}:\n{error}')
+            in_window.warn(self, 'Cannot load span', f'Could not read the saved span from {flags.path}:\n{error}')
         self.refresh();self.show()
 
     def refresh(self):
@@ -40,8 +42,8 @@ class SpanEditor(QToolButton):
             import pyqtgraph as pg
         self.setEnabled(self.span is not None and not self.load_error)
         self.setText('Unlock span' if self.locked else 'Lock span')
-        self.setToolTip('Span unavailable — reopen the recording to retry.' if self.load_error else
-            'Unlock to drag the span or its edges. Lock it when finished. The span is saved for this file.')
+        self.setToolTip('Span unavailable. Reopen the recording.' if self.load_error else
+            'Drag the span or its edges, then lock it. Saved for this file.')
         for plot, region in self.regions:
             color=(206,81,74) if getattr(plot,'spike_sort_applied',False) else (44,151,102)
             region.setMovable(not self.locked)
@@ -55,6 +57,7 @@ class SpanEditor(QToolButton):
 
     def toggle_lock(self):
         if self.span is None or self.load_error:return
+        if self.locked and not self.may_unlock():return
         if not self.locked and self.span != self.saved:self.save()
         self.locked = not self.locked;self.refresh()
         self.changed.emit()
@@ -91,7 +94,7 @@ class SpanEditor(QToolButton):
             self.store.save(self.view, self.span)
         except (OSError, sqlite3.Error, ValueError, TypeError) as error:
             self.span = self.saved;self.sync_regions()
-            QMessageBox.warning(self, 'Span not saved', f'The last saved span was restored.\n{error}')
+            in_window.warn(self, 'Span not saved', f'The last saved span was restored.\n{error}')
             return
         self.saved = self.span
         self.changed.emit()

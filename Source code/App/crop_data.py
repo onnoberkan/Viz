@@ -1,4 +1,4 @@
-"""Per-recording crop review annotations in Viz Test's separate database."""
+"""Per-recording crop review annotations in Viz's separate database."""
 
 from dataclasses import dataclass, field
 import json
@@ -42,8 +42,26 @@ def use_selected_cluster(review, saved, revision, count=1000):
 
 
 # An EMG span is saved as [start, end, type]. Spans saved before types existed are [start, end].
-SPAN_TYPES = {'rest': 'Rest', 'tremor': 'Involuntary movement (tremor)',
-              'voluntary': 'Voluntary movement', 'sustained': 'Sustained muscle contraction'}
+SPAN_TYPES = {'rest': 'Rest', 'tremor': 'Involuntary movement (tremor)', 'voluntary': 'Voluntary movement'}
+# Version 3.7.1 removed Sustained muscle contraction. Spans saved with it load as voluntary movement.
+RETIRED_SPAN_TYPES = {'sustained': 'voluntary'}
+
+
+def normalize_span_types(intervals):
+    """Return one channel's saved spans with retired types replaced and touching spans of one type joined.
+
+    Spans touch when one starts within 1 ms of the end of the span before it, the rule Crop Data
+    uses when editing. Untyped spans, saved before types existed, are kept as they are. The input
+    list is not changed.
+    """
+    spans = []
+    for start, end, *kind in intervals:
+        kind = [RETIRED_SPAN_TYPES.get(name, name) for name in kind]
+        if kind and spans and spans[-1][2:] == kind and abs(start - spans[-1][1]) <= 1e-3:
+            spans[-1][1] = max(spans[-1][1], end)
+        else:
+            spans.append([start, end, *kind])
+    return spans
 
 
 def clipped_intervals(intervals, span):
@@ -140,8 +158,9 @@ class CropStore:
         patient,channel,start,end,count,selected,selected_count,basis,revision,tremors,good,requested = row
         span = RecordingSpan(start, end) if start is not None and end is not None else None
         if span is not None:span.validate(view.duration)
+        tremors={channel_key:normalize_span_types(intervals) for channel_key,intervals in json.loads(tremors).items()}
         review=CropReview(channel,span,int(count),selected,selected_count,basis,revision,
-                          json.loads(tremors),json.loads(good),
+                          tremors,json.loads(good),
                           requested if requested is not None else (1000 if basis not in ('whole_recording','span') else None))
         if basis=='all_detected' and channel:
             try:
@@ -311,7 +330,7 @@ class CropStore:
                     for encoded,intervals in json.loads(tremors).items():
                         identity=json.loads(encoded)
                         entry['emg_tremor_segments'].append({'channel':identity[0],
-                            'channel_key':identity,'intervals_seconds':clipped_intervals(intervals,span)})
+                            'channel_key':identity,'intervals_seconds':clipped_intervals(normalize_span_types(intervals),span)})
                 view=None
                 # Resolve the whole-recording interval and current sort independently of crop annotations.
                 try:

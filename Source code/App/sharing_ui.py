@@ -3,10 +3,11 @@
 from pathlib import Path
 import threading
 
-from PySide6.QtCore import QObject, Signal, QRunnable, QThreadPool, Qt, Slot
-from PySide6.QtWidgets import (QDialog, QVBoxLayout, QLabel, QProgressBar, QPushButton,
-                               QFileDialog, QInputDialog, QMessageBox)
+from PySide6.QtCore import QObject, Signal, QRunnable, QThreadPool, Slot
+from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QProgressBar, QPushButton,
+                               QFileDialog)
 
+import in_window
 import library_paths
 from review_sharing import export_review, import_review
 
@@ -35,18 +36,20 @@ class SharingProgress(QDialog):
     def __init__(self, parent, title, operation):
         super().__init__(parent)
         self.setWindowTitle(title)
-        self.setWindowModality(Qt.ApplicationModal)
-        self.setMinimumWidth(460)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
         self.label = QLabel('Preparing…')
         self.label.setWordWrap(True)
         layout.addWidget(self.label)
         bar = QProgressBar()
         bar.setRange(0, 0)
-        layout.addWidget(bar)
+        bar.setTextVisible(False)
+        row = QHBoxLayout()
+        row.addWidget(bar, 1)
         self.cancel_button = QPushButton('Cancel')
         self.cancel_button.clicked.connect(self.reject)
-        layout.addWidget(self.cancel_button)
+        row.addWidget(self.cancel_button)
+        layout.addLayout(row)
         self.stop = threading.Event()
         self.result_value, self.error = None, None
         self.task = SharingTask(operation, self.stop)
@@ -65,7 +68,7 @@ class SharingProgress(QDialog):
 
     def reject(self):
         self.stop.set()
-        self.label.setText('Cancelling safely. Existing markings will be kept…')
+        self.label.setText('Cancelling…')
         self.cancel_button.setEnabled(False)
 
     def closeEvent(self, event):
@@ -74,20 +77,21 @@ class SharingProgress(QDialog):
 
     def run(self):
         QThreadPool.globalInstance().start(self.task)
-        self.exec()
+        parent = self.parentWidget()
+        in_window.run_dialog(self, parent)
         if self.error and not isinstance(self.error, InterruptedError):
-            QMessageBox.warning(self.parentWidget(), 'Sharing did not finish',
-                                f'{self.error}\n\nExisting recordings and markings have been kept.')
+            in_window.warn(parent, 'Sharing did not finish',
+                                f'{self.error}\n\nYour recordings and markings are unchanged.')
         return self.result_value
 
 
 def ready(viewer, parent):
     if not viewer.flags or not viewer.catalog_loaded:
-        QMessageBox.information(parent, 'Please wait', 'Wait for the recording library to finish loading.')
+        in_window.warn(parent, 'Please wait', 'The library is still loading.')
         return False
-    if viewer.sort_dialog or viewer.feature_dialog:
-        QMessageBox.information(parent, 'Finish the open review',
-                                'Save and close the sorting or feature window before sharing markings.')
+    if viewer.unfinished_review():
+        in_window.warn(parent, 'Finish the open review',
+                                'Accept, reject or discard the open sort, and let any calculation finish.')
         return False
     return viewer.save_neuron_note()
 
@@ -98,8 +102,7 @@ def export_markings(viewer, parent=None, range_overrides=()):
     parent = parent or viewer
     if not ready(viewer, parent):
         return
-    suggested = library_paths.TEST_SUPPORT / 'Exports/good_channels.json'
-    path, _ = QFileDialog.getSaveFileName(parent, 'Export all markings and saved sorts', str(suggested), 'JSON (*.json)')
+    path, _ = QFileDialog.getSaveFileName(parent, 'Export everything to one file', str(library_paths.EXPORT), 'JSON (*.json)')
     if not path:
         return
     database = viewer.flags.path
@@ -107,22 +110,19 @@ def export_markings(viewer, parent=None, range_overrides=()):
     viewer.flags.connect().commit()
     result = SharingProgress(parent, 'Exporting all markings', lambda **callbacks: export_review(
         path, database, viewer.root, viewer.catalog, version=VERSION, build=BUILD,
-        data_dir=library_paths.data_dir(viewer.root), range_overrides=range_overrides, **callbacks)).run()
+        data_dir=library_paths.data_dir(viewer.root), clinical=library_paths.CLINICAL, results=library_paths.RESULTS,
+        range_overrides=range_overrides, **callbacks)).run()
     if result:
-        QMessageBox.information(parent, 'All markings exported',
-                                f'{result["recordings"]} recordings exported with comments, sorts, reviews, '
-                                f'channel choices, EMG spans and histories.\n\n'
-                                f'Share both files:\n{result["path"]}\n\n{result["source"]}\n\n'
-                                'Your collaborator can build this source and choose File → Import markings… '
-                                'with their matching raw_UCSF folder. Existing exports were kept.')
+        in_window.warn(parent, 'Everything exported',
+                                f'{result["recordings"]} recordings, {"with" if result["clinical"] else "without"} clinical data, in one file:\n{result["path"]}\n\n'
+                                'To open it in Viz 3.14.0 or later, choose File → Import markings…')
 
 
 def activate(viewer, workspace):
     # Clear the old view while it still points to the old database.
     if not viewer.save_neuron_note():
         return False
-    if viewer.crop_dialog:
-        viewer.crop_dialog.close()
+    viewer.pages['spans'].close_dialog()
     if not viewer.clear():
         return False
     library_paths.select_workspace(workspace)
@@ -134,52 +134,49 @@ def activate(viewer, workspace):
 def import_markings(viewer):
     if not ready(viewer, viewer):
         return
-    path, _ = QFileDialog.getOpenFileName(viewer, 'Import complete good_channels.json',
-                                         str(library_paths.TEST_SUPPORT / 'Exports'), 'JSON (*.json)')
+    path, _ = QFileDialog.getOpenFileName(viewer, 'Import a Viz export', str(library_paths.EXPORT.parent), 'JSON (*.json)')
     if not path:
         return
     result = SharingProgress(viewer, 'Importing a separate review copy', lambda **callbacks: import_review(
-        path, viewer.root, library_paths.TEST_SUPPORT, **callbacks)).run()
+        path, viewer.root, library_paths.SUPPORT, clinical=library_paths.CLINICAL, **callbacks)).run()
     if result:
         try:
             if not activate(viewer, result['workspace']):
                 return
         except (OSError, ValueError) as error:
-            QMessageBox.warning(viewer, 'Review copy saved',
+            in_window.warn(viewer, 'Review copy saved',
                                 f'The copy is saved at {result["workspace"]}, but could not be opened:\n{error}')
             return
-        QMessageBox.information(viewer, 'Imported markings opened',
-                                f'Opened {result["recordings"]} recordings in a separate review copy. '
-                                'Comments, sorts and all saved annotations are available in their usual places.\n\n'
-                                'Your previous markings remain saved. Choose File → Use my local markings '
-                                'to return to the original workspace. This imported copy will reopen next launch.')
+        in_window.warn(viewer, 'Imported markings opened',
+                                f'{result["recordings"]} recordings, in a separate copy that reopens next time.\n\n'
+                                'Your own markings are kept. Go back with File → Use my local markings.')
 
 
 def use_local_markings(viewer):
     if not ready(viewer, viewer):
         return
-    if library_paths.active_workspace() == library_paths.TEST_WORKSPACE:
+    if library_paths.active_workspace() == library_paths.WORKSPACE:
         return
     try:
-        activate(viewer, library_paths.TEST_WORKSPACE)
+        activate(viewer, library_paths.WORKSPACE)
     except (OSError, ValueError) as error:
-        QMessageBox.warning(viewer, 'Could not switch markings', str(error))
+        in_window.warn(viewer, 'Could not switch markings', str(error))
 
 
 def choose_markings_copy(viewer):
     if not ready(viewer, viewer):
         return
-    folder = library_paths.TEST_SUPPORT / 'Review copies'
+    folder = library_paths.SUPPORT / 'Review copies'
     copies = sorted((p for p in folder.iterdir() if (p / 'Data/recording_flags.db').is_file()),
                     reverse=True) if folder.is_dir() else []
     labels = ['My local markings'] + [p.name for p in copies]
     current = library_paths.active_workspace()
     index = next((i + 1 for i, path in enumerate(copies) if path == current), 0)
-    selected, ok = QInputDialog.getItem(viewer, 'Choose saved markings',
-                                       'Markings workspace (all copies stay saved):', labels, index, False)
-    if ok:
-        path = library_paths.TEST_WORKSPACE if selected == labels[0] else copies[labels.index(selected) - 1]
+    selected = in_window.choose(viewer, 'Choose saved markings',
+                                'All copies stay saved.', labels, index)
+    if selected is not None:
+        path = library_paths.WORKSPACE if selected == labels[0] else copies[labels.index(selected) - 1]
         try:
             activate(viewer, path)
         except (OSError, ValueError) as error:
-            QMessageBox.warning(viewer, 'Could not switch markings', str(error))
+            in_window.warn(viewer, 'Could not switch markings', str(error))

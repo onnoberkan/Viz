@@ -1,24 +1,33 @@
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QSplitter, QToolButton, QWidget, QCheckBox, QScrollArea, QFrame, QComboBox, QDialogButtonBox
+from PySide6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QSplitter, QStackedWidget, QToolButton, QWidget, QCheckBox, QScrollArea, QFrame, QComboBox, QDialogButtonBox
 import numpy as np
 import pyqtgraph as pg
 import channel_quality
 from channel_roles import ROLES, inferred_role, role_for
+from plot_view import new_plot
 from shift_zoom import ShiftXWheelFilter
+import theme
 
-COLORS = {'neural': '#25834D', 'noisy': '#B26B00', 'quiet': '#B26B00', 'noise': '#C0392B', 'unconnected': '#C0392B', 'flat': '#C0392B', 'clipped': '#C0392B'}
-OTHER = '#5F6672'
+COLORS = theme.QUALITY
+OTHER = theme.MUTED
 
 
-class ChannelLabelDialog(QDialog):
+class ChannelLabelPanel(QWidget):
+    """Takes the place of the spectra in their tab while the channels are labeled."""
+    saved = Signal(object)
+    cancelled = Signal()
+
     def __init__(self, channels, saved, parent=None):
         super().__init__(parent)
-        self.setWindowTitle('Label Channels')
-        self.resize(570, 520)
+        self.setMaximumWidth(640)
         self.combos = {}
         layout = QVBoxLayout(self)
-        note = QLabel('Assign a role to each channel. Save applies each label to matching channel names in all PLX recordings for this patient, including Crop Data and JSON exports.')
+        layout.setContentsMargins(0, 0, 0, 0)
+        title = QLabel('Label channels')
+        title.setObjectName('title')
+        layout.addWidget(title)
+        note = QLabel('Applies to all of this patient’s PLX recordings, on every tab and in exports.')
         note.setWordWrap(True);layout.addWidget(note)
         scroll = QScrollArea();scroll.setWidgetResizable(True)
         content = QWidget();rows = QVBoxLayout(content)
@@ -32,7 +41,7 @@ class ChannelLabelDialog(QDialog):
             self.combos[channel.key] = choice
         rows.addStretch(1);scroll.setWidget(content);layout.addWidget(scroll, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(self.accept);buttons.rejected.connect(self.reject)
+        buttons.accepted.connect(lambda: self.saved.emit(self.assignments()));buttons.rejected.connect(self.cancelled)
         layout.addWidget(buttons)
 
     def assignments(self):
@@ -62,8 +71,10 @@ class SpectrumDialog(QDialog):
         self.filter_status = QLabel()
         self.filter_status.setObjectName('muted')
         self.filter_status.setWordWrap(True)
+        self.filter_status.hide()
         layout.addWidget(self.filter_status)
         split = QSplitter(Qt.Horizontal)
+        split.setHandleWidth(1)
         left = QVBoxLayout()
         buttons = QHBoxLayout()
         for text, fn in (('Field inputs', self.check_fields), ('All', lambda: self.check_all(True)), ('None', lambda: self.check_all(False))):
@@ -71,16 +82,16 @@ class SpectrumDialog(QDialog):
             button.clicked.connect(fn)
             buttons.addWidget(button)
         buttons.addStretch(1)
-        self.label_button = QToolButton(text='Label Channels')
-        self.label_button.setToolTip('Assign Spike, ECoG, EMG, or Other to matching channels across this patient’s PLX recordings.')
+        self.label_button = QToolButton(text='Label channels')
+        self.label_button.setToolTip('Set which channels are spike, ECoG or EMG.')
         self.label_button.clicked.connect(self.edit_labels)
         self.label_button.hide();buttons.addWidget(self.label_button)
         self.notch = QCheckBox('60 Hz notch')
-        self.notch.setToolTip('Filter each continuous recording run at 60 Hz before calculating its displayed spectrum. Original recordings and channel quality labels are unchanged.')
+        self.notch.setToolTip('Changes the plot only, not the recording or the channel labels.')
         self.notch.toggled.connect(self.redraw)
         buttons.addWidget(self.notch)
         self.db = QCheckBox('dB')
-        self.db.setToolTip('Show 10·log₁₀ power.')
+        self.db.setToolTip('10·log₁₀ power')
         self.db.setChecked(True)
         self.db.toggled.connect(self.redraw)
         buttons.addWidget(self.db)
@@ -91,25 +102,20 @@ class SpectrumDialog(QDialog):
         self.list.currentItemChanged.connect(self.redraw)
         panel = QWidget()
         panel.setLayout(left)
-        left.setContentsMargins(0, 0, 0, 0)
+        left.setContentsMargins(0, 0, 12, 0)
         left.addLayout(buttons)
         left.addWidget(self.list, 1)
         split.addWidget(panel)
         graph_panel = QWidget()
         graph_layout = QVBoxLayout(graph_panel)
-        graph_layout.setContentsMargins(0, 0, 0, 0)
-        self.highlight_label = QLabel('Highlighted channel: none')
+        graph_layout.setContentsMargins(12, 0, 0, 0)
+        self.highlight_label = QLabel('Click a curve to highlight it')
         self.highlight_label.setObjectName('muted')
         self.highlight_label.setWordWrap(True)
         graph_layout.addWidget(self.highlight_label)
-        self.plot = pg.PlotWidget(background='w')
+        self.plot = new_plot()
         self.shift_zoom_filter = ShiftXWheelFilter(self.plot)
-        self.plot.setToolTip('Hold Shift while scrolling to zoom only in frequency, keeping the power range fixed.')
-        self.plot.setMenuEnabled(False)
-        self.plot.showGrid(x=True, y=True, alpha=.15)
         self.plot.setLabel('bottom', 'Frequency (Hz)')
-        for axis in ('left', 'bottom'):
-            self.plot.getAxis(axis).enableAutoSIPrefix(False)
         graph_layout.addWidget(self.plot, 1)
         self.selection_summary = QLabel('0 channels selected')
         self.selection_summary.setWordWrap(True)
@@ -125,12 +131,22 @@ class SpectrumDialog(QDialog):
         graph_layout.addWidget(summary_scroll)
         split.addWidget(graph_panel)
         split.setSizes([330, 650])
-        layout.addWidget(split, 1)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(split)
+        self.label_panel = None
+        layout.addWidget(self.stack, 1)
+
+    def set_embedded(self, embedded):
+        """In a tab, the main window already names the recording."""
+        self.heading.setVisible(not embedded)
+        margin = 0 if embedded else 11
+        self.layout().setContentsMargins(margin, margin, margin, margin)
 
     def set_recording(self, title, channels, qualities, selected, pending=False, recording_id=None,
                       saved_roles=None, can_label=False):
         new_recording = recording_id != self.recording_id
         if new_recording:
+            self.close_labels()
             self.recording_id = recording_id
             self.notched.clear();self.notch_pending.clear();self.notch_errors.clear()
         same = [c.key for c in channels] == [c.key for c in self.channels]
@@ -141,11 +157,10 @@ class SpectrumDialog(QDialog):
         self.label_button.setVisible(can_label)
         self.heading.setText(title)
         missing = sum(1 for c in self.channels if c.key not in self.qualities)
-        self.note.setText('Every recorded sample, anti-alias filtered and downsampled (ECoG, LFP and other inputs to about 1 kHz, '
-                          'shown to 400 Hz; microelectrodes to about 8 kHz, shown to 3.2 kHz), then a Welch spectrum: '
-                          'Hann windows of 256 samples per 250 Hz (about 1 s), 50% overlap, none spanning a recording gap. '
-                          'Green: neural; amber: neural with line noise or slow artifact, or no spikes; red: unconnected, artifact, flat or clipped.'
-                          + (f' Measuring {missing} input{"s" * (missing != 1)}…' if pending and missing else ''))
+        self.highlight_label.setToolTip('Welch spectra of the whole recording: Hann windows of about 1 s, 50% overlap, none spanning a recording gap.\n'
+                                        'ECoG, LFP and other inputs are downsampled to about 1 kHz and shown to 400 Hz; microelectrodes to about 8 kHz, shown to 3.2 kHz.')
+        self.note.setText(f'Measuring {missing} channel{"s" * (missing != 1)}…' if pending and missing else '')
+        self.note.setVisible(bool(self.note.text()))
         if checked is None:
             fields = self.field_keys()
             checked = fields or set(selected)
@@ -160,7 +175,7 @@ class SpectrumDialog(QDialog):
             item.setToolTip(quality.detail if quality else 'Not measured yet.')
             item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
             item.setCheckState(Qt.Checked if channel.key in checked else Qt.Unchecked)
-            item.setForeground(QColor(COLORS.get(quality.verdict, OTHER) if quality else OTHER))
+            item.setForeground(QColor(theme.QUALITY_TEXT.get(quality.verdict, OTHER) if quality else OTHER))
             self.list.addItem(item)
             if channel.key == current:
                 self.list.setCurrentItem(item)
@@ -179,9 +194,17 @@ class SpectrumDialog(QDialog):
                  (not self.can_label or role_for(c,self.saved_roles)=='Other'))}
 
     def edit_labels(self):
-        if not self.can_label:return
-        editor=ChannelLabelDialog(self.channels,self.saved_roles,self)
-        if editor.exec()==QDialog.Accepted:self.saveLabels.emit(editor.assignments())
+        if not self.can_label or self.label_panel is not None:return
+        self.label_panel=ChannelLabelPanel(self.channels,self.saved_roles)
+        def save(assignments):
+            self.close_labels();self.saveLabels.emit(assignments)
+        self.label_panel.saved.connect(save);self.label_panel.cancelled.connect(self.close_labels)
+        self.stack.addWidget(self.label_panel);self.stack.setCurrentWidget(self.label_panel)
+
+    def close_labels(self):
+        panel,self.label_panel=self.label_panel,None
+        if panel is None:return
+        self.stack.setCurrentIndex(0);self.stack.removeWidget(panel);panel.hide();panel.deleteLater()
 
     def check_all(self, state):
         self.list.blockSignals(True)
@@ -219,6 +242,9 @@ class SpectrumDialog(QDialog):
                 self.list.scrollToItem(item)
                 return
 
+    def reset_view(self):
+        self.plot.enableAutoRange()
+
     def redraw(self, *_, reset_view=False):
         view = self.plot.getViewBox()
         had_curves = bool(self.plot.listDataItems())
@@ -237,17 +263,16 @@ class SpectrumDialog(QDialog):
         if filtered:
             waiting = len(needed & self.notch_pending)
             failed = len(needed & self.notch_errors.keys())
-            self.filter_status.setText((f'Calculating 60 Hz notch spectra for {waiting} channel(s)…' if waiting else
-                                        f'60 Hz notch applied to displayed spectra.' if needed and not failed else
-                                        '60 Hz notch selected.') +
-                                       (f' {failed} channel(s) could not be filtered: {next(iter(self.notch_errors.values()))}' if failed else ''))
+            self.filter_status.setText((f'Filtering {waiting} channel{"s" * (waiting != 1)}… ' if waiting else '') +
+                                       (f'{failed} not filtered: {next(iter(self.notch_errors.values()))}' if failed else ''))
         else:self.filter_status.clear()
+        self.filter_status.setVisible(bool(self.filter_status.text()))
         decibels = self.db.isChecked()
         self.plot.setLabel('left', 'Power (dB, native counts²/Hz)' if decibels else 'Power (native counts²/Hz)')
         scale = (lambda power: 10*np.log10(power)) if decibels else (lambda power: power)
         current = self.list.currentItem().data(Qt.UserRole) if self.list.currentItem() else None
         highlighted = next((c.name for c in self.channels if c.key == current), None)
-        self.highlight_label.setText(f'Highlighted channel: {highlighted}' if highlighted else 'Highlighted channel: none')
+        self.highlight_label.setText(f'Highlighted: {highlighted}' if highlighted else 'Click a curve to highlight it')
         self.plot.clear()
         names = {c.key: c.name for c in self.channels}
         top = None

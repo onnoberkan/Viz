@@ -13,6 +13,7 @@ import sqlite3
 import struct
 import tempfile
 import threading
+import weakref
 import zlib
 import numpy as np
 import library_paths
@@ -462,8 +463,20 @@ def read_channel(channel, lo, hi, wave_cache=None):
         if y is None:
             with source.path.open('rb') as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as raw:
                 y = samples(part,a,b,raw)
-        x = np.arange(a,b,dtype=np.float64)
-        x /= part.run.fs
-        x += part.start
-        result.append(dict(part=part,x=x,y=y))
+        result.append(dict(part=part,x=sample_times(part.start,part.run.fs,a,b),y=y))
     return result
+
+
+shared_times = weakref.WeakValueDictionary()
+
+
+def sample_times(start, fs, first, last):
+    """Channels recorded together share one array of times. An MPX file has 50 of them, with 2 million samples each."""
+    key = (start,fs,first,last)
+    x = shared_times.get(key)
+    if x is None:
+        x = np.arange(first,last,dtype=np.float64)
+        x /= fs
+        x += start
+        shared_times[key] = x
+    return x

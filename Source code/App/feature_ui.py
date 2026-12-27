@@ -1,9 +1,13 @@
 import json
 from pathlib import Path
 from PySide6.QtCore import Qt, QObject, Signal, Slot, QRunnable, QThreadPool
+import in_window
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QToolButton,
-                              QTableWidget, QTableWidgetItem, QHeaderView, QFileDialog, QMessageBox, QComboBox)
+                              QTableWidget, QTableWidgetItem, QHeaderView, QFileDialog, QComboBox, QSplitter, QWidget)
 import pyqtgraph as pg
+from plot_view import new_plot
+from shift_zoom import ShiftXWheelFilter
+import theme
 from spike_features import METRICS, export_csv
 from signal_units import set_voltage_axis
 import hemispheres
@@ -32,6 +36,8 @@ class PlotTask(QRunnable):
 class FeaturePlotDialog(QDialog):
     def __init__(self, feature, result, run_index, pieces, span, saved_sort, parent):
         super().__init__(parent)
+        # Kept here because placing the plot beside the table changes its parent.
+        self.channel = getattr(parent, 'channel', None)
         self.key, self.name, self.unit = feature
         self.result, self.pieces, self.span, self.saved_sort = result, pieces, span, saved_sort
         self.revision = 0
@@ -45,6 +51,7 @@ class FeaturePlotDialog(QDialog):
         layout = QVBoxLayout(self)
         header = QHBoxLayout()
         self.heading = QLabel()
+        self.heading.setObjectName('title')
         header.addWidget(self.heading, 1)
         self.segment = QComboBox()
         for run in result['runs']:
@@ -54,23 +61,17 @@ class FeaturePlotDialog(QDialog):
         self.segment.currentIndexChanged.connect(self.refresh)
         header.addWidget(self.segment)
         layout.addLayout(header)
-        self.plot = pg.PlotWidget(background='w')
-        self.plot.setMenuEnabled(False)
-        self.plot.showGrid(x=True, y=True, alpha=.12)
+        self.plot = new_plot()
+        self.shift_zoom = ShiftXWheelFilter(self.plot)
         self.plot.setClipToView(True)
         self.plot.setDownsampling(auto=True, mode='peak')
         self.plot.addLegend(offset=(12, 12), brush=pg.mkBrush(255, 255, 255, 230))
-        for axis in ('left', 'bottom'):
-            self.plot.getAxis(axis).enableAutoSIPrefix(False)
         layout.addWidget(self.plot, 1)
         self.status = QLabel()
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         footer = QHBoxLayout()
         footer.addStretch()
-        reset = QToolButton(text='Reset view')
-        reset.clicked.connect(lambda: self.plot.autoRange())
-        footer.addWidget(reset)
         close = QToolButton(text='Close')
         close.clicked.connect(self.reject)
         footer.addWidget(close)
@@ -80,6 +81,9 @@ class FeaturePlotDialog(QDialog):
 
     def cancel(self, _):
         self.revision += 1
+
+    def reset_view(self):
+        self.plot.autoRange()
 
     def refresh(self, *_):
         self.revision += 1
@@ -91,7 +95,7 @@ class FeaturePlotDialog(QDialog):
         run = self.result['runs'][run_index]
         value = run['values'].get(self.key)
         self.heading.setText(f'{self.name} · ' + ('N/A' if value is None else f'{value:.6g} {self.unit}'))
-        self.status.setText('Loading plot…')
+        self.status.setText('Loading…')
         self.status.show()
         if run_index in self.cache:
             self.render(self.revision, self.cache[run_index], '')
@@ -113,14 +117,14 @@ class FeaturePlotDialog(QDialog):
         self.plot.setLabel('bottom', data['xlabel'])
         self.plot.setLabel('left', data['ylabel'])
         if self.key == 'SNR':
-            set_voltage_axis(self.plot, getattr(self.parent(), 'channel', None), filtered=True)
+            set_voltage_axis(self.plot, self.channel, filtered=True)
         for low, high in data['regions']:
             region = pg.LinearRegionItem((low, high), movable=False,
                                          brush=pg.mkBrush(74, 111, 165, 25), pen=pg.mkPen(None))
             region.setZValue(-5)
             self.plot.addItem(region)
         for bar in data['bars']:
-            self.plot.addItem(pg.BarGraphItem(**bar, brush='#8CA5C8', pen=None))
+            self.plot.addItem(pg.BarGraphItem(**bar, brush='#92A6C1', pen=None))
         for line in data['lines']:
             if line.get('scatter'):
                 self.plot.plot(line['x'], line['y'], pen=None, symbol='o', symbolSize=4,
@@ -130,8 +134,8 @@ class FeaturePlotDialog(QDialog):
                                pen=pg.mkPen(line['color'], width=.7 if line.get('thin') else 2))
         for direction, value, label in data['markers']:
             self.plot.addItem(pg.InfiniteLine(value, angle=90 if direction == 'v' else 0,
-                pen=pg.mkPen('#CE514A', width=1.5, style=Qt.DashLine), label=label,
-                labelOpts={'position': .85, 'color': '#CE514A'}))
+                pen=pg.mkPen(theme.ERROR, width=1.5, style=Qt.DashLine), label=label,
+                labelOpts={'position': .85, 'color': theme.ERROR}))
         caption = data.get('caption', '')
         self.status.setText(caption)
         self.status.setVisible(bool(caption))
@@ -152,7 +156,7 @@ class FeatureDialog(QDialog):
         self.setWindowModality(Qt.WindowModal)
         self.resize(820, 530)
         layout = QVBoxLayout(self)
-        self.heading_text = f'{channel.name} · {span.start:.6g}–{span.end:.6g} s'
+        self.heading_text = f'{channel.name} · {span.start:.1f}–{span.end:.1f} s'
         self.heading = QLabel(self.heading_text)
         layout.addWidget(self.heading)
         self.table = QTableWidget()
@@ -165,8 +169,21 @@ class FeatureDialog(QDialog):
         self.table.setCursor(Qt.PointingHandCursor)
         self.table.cellClicked.connect(self.open_plot)
         self.table.cellActivated.connect(self.open_plot)
-        layout.addWidget(self.table, 1)
-        self.status = QLabel('Calculating features from saved spikes…')
+        self.split = QSplitter(Qt.Horizontal)
+        self.split.setChildrenCollapsible(False)
+        self.split.setHandleWidth(1)
+        self.split.addWidget(self.table)
+        self.plot_area = QWidget()
+        area = QVBoxLayout(self.plot_area)
+        area.setContentsMargins(12, 0, 0, 0)
+        self.plot_hint = QLabel('Pick a feature to plot')
+        self.plot_hint.setObjectName('empty')
+        self.plot_hint.setAlignment(Qt.AlignCenter)
+        area.addWidget(self.plot_hint, 1)
+        self.split.addWidget(self.plot_area)
+        self.split.setSizes([430, 570])
+        layout.addWidget(self.split, 1)
+        self.status = QLabel('Calculating…')
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         footer = QHBoxLayout()
@@ -175,11 +192,20 @@ class FeatureDialog(QDialog):
         self.export_button.setEnabled(False)
         self.export_button.clicked.connect(self.export)
         footer.addWidget(self.export_button)
-        close = QToolButton(text='Close')
-        close.clicked.connect(self.reject)
-        footer.addWidget(close)
+        self.close_button = QToolButton(text='Close')
+        self.close_button.clicked.connect(self.reject)
+        footer.addWidget(self.close_button)
         layout.addLayout(footer)
         self.finished.connect(self.close_plot)
+
+    def set_embedded(self, embedded):
+        margin = 0 if embedded else 11
+        self.layout().setContentsMargins(margin, margin, margin, margin)
+        self.close_button.setVisible(not embedded)
+
+    def reset_view(self):
+        if self.plot_dialog is not None:
+            self.plot_dialog.reset_view()
 
     def close_plot(self, *_):
         if self.plot_dialog is not None:
@@ -193,10 +219,17 @@ class FeatureDialog(QDialog):
         self.plot_dialog = FeaturePlotDialog(METRICS[row], self.result, max(0, col-2),
                                              self.pieces, self.span, self.saved_sort, self)
         self.plot_dialog.finished.connect(self.plot_closed)
+        self.plot_dialog.setWindowModality(Qt.NonModal)
+        self.plot_dialog.setParent(self.plot_area, Qt.Widget)
+        self.plot_dialog.setAttribute(Qt.WA_Moved, True)
+        self.plot_dialog.layout().setContentsMargins(0, 0, 0, 0)
+        self.plot_hint.hide()
+        self.plot_area.layout().addWidget(self.plot_dialog, 1)
         self.plot_dialog.show()
 
     def plot_closed(self, _):
         self.plot_dialog = None
+        self.plot_hint.show()
 
     def set_hemisphere(self, entry):
         self.hemisphere = entry
@@ -223,8 +256,7 @@ class FeatureDialog(QDialog):
         self.table.setRowCount(len(METRICS))
         for row, (key, name, unit) in enumerate(METRICS):
             label = QTableWidgetItem(name)
-            label.setForeground(pg.mkColor('#4A6FA5'))
-            label.setToolTip('Click to view plot')
+            label.setForeground(pg.mkColor(theme.ACCENT))
             self.table.setItem(row, 0, label)
             self.table.setItem(row, 1, QTableWidgetItem(unit))
             for col, run in enumerate(runs, 2):
@@ -251,4 +283,4 @@ class FeatureDialog(QDialog):
             else:
                 export_csv(path, result)
         except (OSError, ValueError) as error:
-            QMessageBox.warning(self, 'Features not exported', str(error))
+            in_window.warn(self, 'Features not exported', str(error))

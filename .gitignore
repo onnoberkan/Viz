@@ -1,10 +1,17 @@
 # Private
 notes_to_self.md
 
-# Support Folder
+# Saved markings
+Viz markings/
 Viz Test Support/
 
-# From Viz Test Project/.gitignore
+# Recordings and exported markings
+raw_UCSF/
+good_channels*.json
+UCSF_units_ECoG*.json
+clinical-data.json
+
+# Builds and local files
 .DS_Store
 .venv/
 build/

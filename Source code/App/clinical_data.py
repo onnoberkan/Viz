@@ -1,4 +1,4 @@
-"""Clinical summary for the selected patient, read from a local file that is never exported or committed."""
+"""Clinical summary for the selected patient, read from a local file. Exports include it. Git does not."""
 
 import json
 from html import escape
@@ -11,7 +11,7 @@ import library_paths
 
 def load():
     try:
-        data = json.loads((library_paths.TEST_SUPPORT / 'clinical-data.json').read_text(encoding='utf-8'))
+        data = json.loads(library_paths.CLINICAL.read_text(encoding='utf-8'))
         return data['patients'] if data.get('version') == 1 else {}
     except (OSError, ValueError, KeyError, AttributeError):
         return {}
@@ -43,10 +43,15 @@ class ClinicalDialog(QDialog):
         self.setWindowTitle(f'Clinical data · {name}')
         record = load().get(name)
         if record is None:
-            self.text.setText(f'<h3>{escape(name)}</h3>No clinical data for this patient.')
+            self.text.setText(f'<h3>{escape(name)}</h3>No clinical data')
         else:
-            rows = ''.join(f'<tr><td style="color:#5F6672;padding:3px 18px 3px 0;white-space:nowrap">{escape(label)}</td>'
+            rows = ''.join(f'<tr><td style="color:#636363;padding:3px 18px 3px 0;white-space:nowrap">{escape(label)}</td>'
                            f'<td style="padding:3px 0">{escape(value)}</td></tr>' for label, value in summary(record))
-            other = '' if record['database_id'] == name else f'<p>Listed as {escape(record["database_id"])} in the clinical spreadsheet.</p>'
+            other = '' if record['database_id'] == name else f'<p>Spreadsheet ID: {escape(record["database_id"])}</p>'
             self.text.setText(f'<h3>{escape(name)}</h3>{other}<table>{rows}</table>')
-        self.adjustSize()
+        if self.isWindow():self.adjustSize()
+
+    def set_embedded(self, embedded):
+        margin = 0 if embedded else 11
+        self.layout().setContentsMargins(margin, margin, margin, margin)
+        if not embedded:self.adjustSize()

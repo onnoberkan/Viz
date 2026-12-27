@@ -6,39 +6,42 @@ from pathlib import Path
 
 HEMISPHERE_FOLDERS = {'left_hemisphere': 'Left', 'right_hemisphere': 'Right', 'unknown_hemisphere': None}
 LOCATION = 'library-location.txt'
-TEST_SUPPORT = Path(os.environ['VIZ_TEST_SUPPORT']).resolve()
-TEST_WORKSPACE = TEST_SUPPORT / 'Workspace/00 Viz'
-TEST_RECORDINGS = Path(os.environ['VIZ_TEST_RECORDINGS']).resolve()
-CACHE_ROOT = TEST_SUPPORT / 'Cache'
+SUPPORT = Path(os.environ['VIZ_SUPPORT']).resolve()
+WORKSPACE = SUPPORT / 'Workspace/00 Viz'
+RECORDINGS = Path(os.environ['VIZ_RECORDINGS']).resolve()
+CLINICAL = Path(os.environ.get('VIZ_CLINICAL', SUPPORT / 'clinical-data.json'))
+EXPORT = Path(os.environ.get('VIZ_EXPORT', SUPPORT / 'Exports/UCSF_units_ECoG.json'))   # the one file to share
+RESULTS = EXPORT.parent / 'results'   # the lists behind the figures, when Viz is in its project
+CACHE_ROOT = SUPPORT / 'Cache'
 _workspaces = {}
 _files = {}
 
 
 def active_workspace():
     try:
-        relative = (TEST_SUPPORT / 'active-review.txt').read_text().strip()
-        selected = (TEST_SUPPORT / relative).resolve()
-        if (selected.parent == (TEST_SUPPORT / 'Review copies').resolve()
+        relative = (SUPPORT / 'active-review.txt').read_text().strip()
+        selected = (SUPPORT / relative).resolve()
+        if (selected.parent == (SUPPORT / 'Review copies').resolve()
                 and (selected / 'Data/recording_flags.db').is_file()):
             return selected
     except OSError:
         pass
-    return TEST_WORKSPACE
+    return WORKSPACE
 
 
 def select_workspace(path):
     selected = Path(path).resolve()
-    if selected != TEST_WORKSPACE and (selected.parent != (TEST_SUPPORT / 'Review copies').resolve()
+    if selected != WORKSPACE and (selected.parent != (SUPPORT / 'Review copies').resolve()
                                       or not (selected / 'Data/recording_flags.db').is_file()):
         raise ValueError('Choose a completed Viz review copy.')
-    TEST_SUPPORT.mkdir(parents=True, exist_ok=True)
-    temporary = TEST_SUPPORT / f'.active-review-{uuid.uuid4().hex}.tmp'
+    SUPPORT.mkdir(parents=True, exist_ok=True)
+    temporary = SUPPORT / f'.active-review-{uuid.uuid4().hex}.tmp'
     try:
         with temporary.open('x') as file:
-            file.write(str(selected.relative_to(TEST_SUPPORT)))
+            file.write(str(selected.relative_to(SUPPORT)))
             file.flush()
             os.fsync(file.fileno())
-        os.replace(temporary, TEST_SUPPORT / 'active-review.txt')
+        os.replace(temporary, SUPPORT / 'active-review.txt')
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -53,11 +56,11 @@ def open_root(root):
         selected = (root / location).resolve()
         if selected.is_dir():
             library = selected
-            _workspaces[library] = TEST_WORKSPACE
+            _workspaces[library] = WORKSPACE
     except (OSError, StopIteration):
         pass
     if library.is_dir() and any(is_patient(child) for child in library.iterdir() if child.is_dir()):
-        _workspaces[library] = TEST_WORKSPACE
+        _workspaces[library] = WORKSPACE
     found = workspace(library)
     if found:
         try:
@@ -70,7 +73,7 @@ def open_root(root):
 
 def workspace(root):
     root = Path(root).resolve()
-    if root in (TEST_RECORDINGS, TEST_WORKSPACE.parent) or (root / '00 Viz').is_dir():
+    if root in (RECORDINGS, WORKSPACE.parent) or (root / '00 Viz').is_dir():
         return active_workspace()
     return active_workspace() if root in _workspaces else None
 

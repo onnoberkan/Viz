@@ -1,9 +1,18 @@
+from functools import lru_cache
 import hashlib
 import json
 import math
 from pathlib import Path
 import sqlite3
 import library_paths
+
+
+@lru_cache(maxsize=8192)
+def identify(root, paths):
+    """Asked for dozens of times whenever a recording opens, and each path takes a look at the disk."""
+    paths = sorted({str(Path(p).resolve().relative_to(root)) for p in paths})
+    sources = json.dumps(paths, ensure_ascii=False, separators=(',', ':'))
+    return hashlib.sha256(sources.encode('utf-8')).hexdigest(), sources
 
 
 class RecordingFlags:
@@ -19,9 +28,7 @@ class RecordingFlags:
         return self.paths_identity(s.path for s in view.sources)
 
     def paths_identity(self, paths):
-        paths = sorted({str(Path(p).resolve().relative_to(self.root)) for p in paths})
-        sources = json.dumps(paths, ensure_ascii=False, separators=(',', ':'))
-        return hashlib.sha256(sources.encode('utf-8')).hexdigest(), sources
+        return identify(self.root, tuple(paths))
 
     def connect(self):
         if self.connection is None:

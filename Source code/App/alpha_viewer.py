@@ -7,12 +7,12 @@ import sqlite3
 import sys
 import time
 APP_STARTED = time.perf_counter()
-VERSION = '3.7.0'
-BUILD = '85'
+VERSION = '3.15.0'
+BUILD = '99'
 import numpy as np
 from PySide6.QtCore import Qt, QObject, Signal, QRunnable, QThreadPool, QTimer, QEvent
-from PySide6.QtGui import QColor, QBrush, QIcon, QPixmap, QPainter
-from PySide6.QtWidgets import QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QSplitter, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QTreeWidget, QTreeWidgetItem, QCheckBox, QFileDialog, QMessageBox, QToolButton, QMenu, QScrollArea, QFrame, QSizePolicy, QListWidget, QListWidgetItem, QWidgetAction
+from PySide6.QtGui import QColor, QIcon, QPixmap, QPainter, QKeySequence
+from PySide6.QtWidgets import QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QSplitter, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QTreeWidget, QTreeWidgetItem, QCheckBox, QFileDialog, QMessageBox, QToolButton, QMenu, QScrollArea, QFrame, QSizePolicy, QListWidget, QListWidgetItem, QWidgetAction, QTabWidget, QComboBox, QStackedWidget
 pg = None
 import alpha_reader as reader
 import channel_quality
@@ -21,6 +21,7 @@ from shift_zoom import shift_zoom_x
 import theme
 import patient_targets
 import hemispheres
+import in_window
 import library_paths
 from recording_flags import RecordingFlags
 from crop_data import CropStore
@@ -30,9 +31,19 @@ from span_editor import SpanEditor
 from spike_sorting import SpikeSortStore, sort_channel, source_signature
 from unit_acceptance import UnitAcceptanceStore, validate_review
 from spike_features import FeatureStore, calculate_features, METRICS
+from workspace_tabs import TabPage
 
 
-QUALITY_COLORS={'neural':'#25834D','noisy':'#B26B00','quiet':'#B26B00','noise':'#C0392B','unconnected':'#C0392B','flat':'#C0392B','clipped':'#C0392B'}
+
+
+# The tabs, in the order a recording is usually worked through.
+TABS=(('traces','Traces','Drag or swipe sideways to move in time. Double-click to enlarge.'),
+      ('sort','Sort spikes','Sort a spike channel, then accept or reject the unit.'),
+      ('features','Features','Firing features of the sorted neuron.'),
+      ('spans','EMG spans','Mark rest and movement. Tick the good ECoG channels.'),
+      ('spectra','Spectra','Power spectra, colored by channel quality.'),
+      ('clinical','Clinical data','Diagnosis, age, disease duration and UPDRS.'))
+PLOT_TABS=('traces','sort','features','spans','spectra')
 
 
 def page():
@@ -71,7 +82,7 @@ class ChannelMenu(QMenu):
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.list.setVerticalScrollMode(QListWidget.ScrollPerPixel)
         self.list.setTextElideMode(Qt.ElideRight);self.list.setUniformItemSizes(True)
-        self.list.setStyleSheet('QListWidget { border: none; outline: none; } QListWidget::item { padding: 7px 10px; } QListWidget::item:selected { background: #D6E4F7; color: #1C2028; }')
+        self.list.setStyleSheet('QListWidget { border: none; outline: none; } QListWidget::item { padding: 7px 10px; } QListWidget::item:selected { background: #F0F0F0; color: #272727; }')
         action=QWidgetAction(self);action.setDefaultWidget(self.list);self.addAction(action)
         self.list.itemChanged.connect(lambda item:self.channelToggled.emit(item.data(Qt.UserRole),item.checkState()==Qt.Checked))
         self.fit_list()
@@ -99,112 +110,244 @@ class ChannelMenu(QMenu):
     def showEvent(self,event):
         super().showEvent(event);self.keep_on_screen();self.list.setFocus()
 
-class HeightGrip(QWidget):
-    def __init__(self,plot,changed):
-        super().__init__(plot);self.plot=plot;self.changed=changed;self.origin=None;self.hover=False
-        self.setCursor(Qt.SplitVCursor);self.setFixedHeight(8);self.setToolTip('Drag to change this plot’s height. Double-click to reset it.')
-        plot.installEventFilter(self);self.place()
-    def place(self):
-        self.setGeometry(0,self.plot.height()-self.height(),self.plot.width(),self.height());self.raise_()
-    def eventFilter(self,watched,event):
-        if event.type()==QEvent.Resize:self.place()
-        return False
-    def paintEvent(self,event):
-        active=self.hover or self.origin is not None;line=3 if active else 1
-        QPainter(self).fillRect(0,self.height()-line,self.width(),line,QColor(theme.ACCENT if active else '#DDE0E6'))
-    def enterEvent(self,event):
-        self.hover=True;self.update()
-    def leaveEvent(self,event):
-        self.hover=False;self.update()
-    def mousePressEvent(self,event):
-        if event.button()==Qt.LeftButton:self.origin=(event.globalPosition().y(),self.plot.height());event.accept()
-    def mouseMoveEvent(self,event):
-        if self.origin is not None:self.changed(self.plot,max(60,round(self.origin[1]+event.globalPosition().y()-self.origin[0])))
-    def mouseReleaseEvent(self,event):
-        self.origin=None;self.update()
-    def mouseDoubleClickEvent(self,event):
-        self.origin=None;self.changed(self.plot,None)
-
 class Viewer(QMainWindow):
     def __init__(self,root):
         super().__init__();self.root=Path(root);self.pool=QThreadPool(self);self.pool.setMaxThreadCount(2)
         self.quality_pool=QThreadPool(self);self.quality_pool.setMaxThreadCount(1)
         self.revisions={};self.callbacks={};self.catalog={};self.views=[];self.view=None;self.patient=None;self.loaded=[];self.ready=False;self.error='';self.issues=[]
-        self.source_cache=None;self.wave_cache=None;self.trace_cache=OrderedDict();self.trace_cache_bytes=0;self.catalog_loaded=False
+        self.source_cache=None;self.wave_cache=None;self.trace_cache=OrderedDict();self.spare_plots=[];self.catalog_loaded=False
         self.flags=None;self.good_saved=False;self.rating_unlocked=False;self.filtered_records={};self.filtered_files={};self.targets={};self.hemispheres={};self.hemisphere_files={}
         self.catalog_sources={}
         self.progress_revision=None
-        self.available_channels=[];self.selected_channels=[];self.loaded_by_channel={};self.plot_keys=[];self.plot_heights={};self.channel_roles={}
+        self.available_channels=[];self.selected_channels=[];self.loaded_by_channel={};self.plot_keys=[];self.plot_heights={};self.tab_heights={'sort':{},'spans':{}};self.emg_modes={'filtered':False,'auto':False};self.page_scroll=None;self.channel_roles={}
         self.active_spike_channel=None;self.sort_dialog=None;self.recording_windows={};self.spike_results={};self.spike_store_error='';self.sort_progress={}
         self.feature_dialog=None;self.saved_note=''
-        self.sorted_color=QColor('#25834D')
+        self.sorted_color=QColor(theme.SUCCESS)
         marker=QPixmap(12,12);marker.fill(Qt.transparent)
         painter=QPainter(marker);painter.setRenderHint(QPainter.Antialiasing);painter.setPen(Qt.NoPen);painter.setBrush(self.sorted_color);painter.drawEllipse(2,2,8,8);painter.end()
-        self.sorted_icon=QIcon(marker)
+        self.sorted_icon=QIcon(marker);marker=QPixmap(marker);marker.fill(Qt.transparent)
+        painter=QPainter(marker);painter.setRenderHint(QPainter.Antialiasing);painter.setPen(Qt.NoPen);painter.setBrush(Qt.white);painter.drawEllipse(2,2,8,8);painter.end()
+        self.sorted_icon.addPixmap(marker,QIcon.Selected)
         self.channels_complete=False;self.channel_error='';self.pending_channel_selection=None;self.channel_preferences=None
         self.auto_channels=True;self.quality_pending=False;self.channel_quality={};self.quality_cache=OrderedDict();self.channel_votes={}
         self.quality_store=None;self.labels_pending=False;self.label_error='';self.spectrum_dialog=None;self.crop_dialog=None;self.crop_span=None
         self.trace_timer=QTimer(self,interval=120,singleShot=True);self.trace_timer.timeout.connect(self.load_trace)
-        self.setWindowTitle('Viz Test — Read-only recordings');self.resize(1240,800);self.setMinimumSize(850,560)
-        outer,layout=page();self.setCentralWidget(outer);split=QSplitter(Qt.Horizontal);layout.addWidget(split)
-        left,ll=page();left.setMinimumWidth(190);heading=QLabel('Patients');heading.setObjectName('heading');ll.addWidget(heading)
-        types=QHBoxLayout();types.setSpacing(12);self.type_boxes={}
-        for suffix,label,tip in (('.map','MAP','Alpha Omega .map recordings (Electrode channels, 12 or 24 kHz).'),
-                                 ('.mpx','MPX','Alpha Omega .mpx recordings (SPK and RAW channels, 44 kHz).'),
-                                 ('.plx','PLX','Plexon-format .plx copies from the lab server (UCSF_141 onward). They were converted from APM recordings (20 kHz) or Alpha Omega MAP recordings (24 kHz), not recorded on a Plexon system.')):
-            box=QCheckBox(label);box.setChecked(True);box.setToolTip(tip+' Untick to hide these recordings and patients who only have them.');box.toggled.connect(self.format_changed);types.addWidget(box);self.type_boxes[suffix]=box
-        types.addStretch(1);ll.addLayout(types)
-        self.only_good=QCheckBox('Only good recordings');self.only_good.setToolTip('Show flagged recordings and patients with at least one matching recording.');self.only_good.toggled.connect(lambda checked:self.recording_filter_changed(self.only_good,checked));ll.addWidget(self.only_good)
-        self.only_bad=QCheckBox('Only bad recordings');self.only_bad.setToolTip('Show recordings not marked good, including rejected single-unit sorts.');self.only_bad.toggled.connect(lambda checked:self.recording_filter_changed(self.only_bad,checked));ll.addWidget(self.only_bad)
-        self.show_movement=QCheckBox('Show movement recordings');self.show_movement.setToolTip('Show recordings with saved EMG movement spans (any type but rest), whether marked good or not. Includes segments outside the current crop.');self.show_movement.toggled.connect(lambda checked:self.recording_filter_changed(self.show_movement,checked));ll.addWidget(self.show_movement)
-        self.search=QLineEdit(placeholderText='Search patients…',clearButtonEnabled=True);self.search.textChanged.connect(self.filter);ll.addWidget(self.search)
-        self.tree=QTreeWidget(headerHidden=True,indentation=12);self.tree.currentItemChanged.connect(self.choose);self.tree.itemExpanded.connect(self.expanded);ll.addWidget(self.tree,1)
-        self.sort_total=QLabel('0 patients · 0 sorted neurons');self.sort_total.setObjectName('muted');self.sort_total.setWordWrap(False)
-        self.sort_total_help='Totals for the patients listed under the file-type, Only good recordings, Only bad recordings, and Show movement recordings filters; searching does not change them. Each saved selected cluster counts as one neuron per recording/channel. Historical, cleared and mismatched-span results are excluded.'
-        self.sort_total.setToolTip(self.sort_total_help)
-        ll.addWidget(self.sort_total);split.addWidget(left)
-        right,rl=page();header=QHBoxLayout();self.title=QLabel('Choose a patient');self.title.setObjectName('heading');self.title.setWordWrap(True);header.addWidget(self.title,1)
-        self.good_recording=QCheckBox('Good recording');self.good_recording.hide();self.good_recording.toggled.connect(self.mark_good);header.addWidget(self.good_recording)
-        self.rating_lock=QToolButton(text='Unlock rating');self.rating_lock.setToolTip('Unlock one rating change for this recording. Ratings lock again after the change or when you switch recordings.');self.rating_lock.hide();self.rating_lock.clicked.connect(self.toggle_rating_lock);header.addWidget(self.rating_lock)
-        rl.addLayout(header)
-        subheader=QHBoxLayout();self.subtitle=QLabel('');self.subtitle.setObjectName('muted');subheader.addWidget(self.subtitle,1)
-        self.channel_button=QToolButton(text='Channels');self.channel_button.setPopupMode(QToolButton.InstantPopup)
-        self.channel_menu=ChannelMenu(self.channel_button);self.channel_menu.aboutToShow.connect(self.load_available_channels);self.channel_button.setMenu(self.channel_menu)
-        self.channel_menu.channelToggled.connect(self.toggle_channel)
-        self.sort_button=QToolButton(text='Sort spikes');self.sort_button.hide();self.sort_button.clicked.connect(self.open_spike_sorting);subheader.addWidget(self.sort_button)
-        self.feature_button=QToolButton(text='Calculate features');self.feature_button.hide();self.feature_button.setEnabled(False)
-        self.feature_button.clicked.connect(self.open_features);subheader.addWidget(self.feature_button)
-        self.span_editor=SpanEditor(self);self.span_editor.changed.connect(self.refresh_spike_sorts);self.span_editor.changed.connect(self.refresh_sort_progress);self.span_editor.changed.connect(self.span_range_changed);subheader.addWidget(self.span_editor)
-        self.spectra_button=QToolButton(text='Spectra');self.spectra_button.setToolTip('Power spectra of this recording\'s inputs over the entire recording, colored by channel quality.')
-        self.spectra_button.clicked.connect(self.open_spectra);self.spectra_button.hide();subheader.addWidget(self.spectra_button)
-        self.clinical_button=QToolButton(text='Clinical data');self.clinical_button.setToolTip('Diagnosis, age, disease duration and UPDRS scores for this patient.')
-        self.clinical_button.clicked.connect(self.open_clinical);self.clinical_button.hide();self.clinical_dialog=None;subheader.addWidget(self.clinical_button)
-        self.crop_button=QToolButton(text='Crop Data');self.crop_button.clicked.connect(self.open_crop_data)
-        self.crop_button.hide();subheader.addWidget(self.crop_button)
-        self.channel_button.hide();subheader.addWidget(self.channel_button);rl.addLayout(subheader)
-        self.trace_area=QScrollArea();self.trace_area.setWidgetResizable(True);self.trace_area.setFrameShape(QFrame.NoFrame);self.trace_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff);trace_holder=QWidget()
-        plots_layout=QVBoxLayout(trace_holder);plots_layout.setContentsMargins(0,0,0,0);plots_layout.setSpacing(12);self.plots_layout=plots_layout
-        self.trace_layout=QVBoxLayout();self.trace_layout.setSpacing(12);plots_layout.addLayout(self.trace_layout,1)
-        self.trace_area.setWidget(trace_holder);rl.addWidget(self.trace_area,1)
-        notes_header=QHBoxLayout();self.notes_title=QLabel('Neuron notes');self.notes_title.setObjectName('heading');notes_header.addWidget(self.notes_title)
-        self.notes_status=QLabel('');self.notes_status.setObjectName('muted');notes_header.addWidget(self.notes_status,1)
-        self.notes_save=QPushButton('Save note');self.notes_save.clicked.connect(self.save_neuron_note);notes_header.addWidget(self.notes_save)
-        rl.addLayout(notes_header)
-        self.notes_edit=QPlainTextEdit();self.notes_edit.setPlaceholderText('Notes about this neuron and recording…')
-        self.notes_edit.setFixedHeight(94);self.notes_edit.textChanged.connect(self.note_edited);rl.addWidget(self.notes_edit)
-        self.notes_edit.setEnabled(False);self.notes_save.setEnabled(False)
+        self.setWindowTitle('Viz — Read-only recordings');self.fit_window();self.setMinimumSize(940,600)
+        self.sort_ready=False;self.features_ready=False;self.filling=False;self.resume_at=None;self.last_tab='traces';self.clinical_dialog=None
+        self.fill_timer=QTimer(self,interval=0,singleShot=True);self.fill_timer.timeout.connect(self.fill_pages)
+        split=QSplitter(Qt.Horizontal);split.setHandleWidth(6);split.setChildrenCollapsible(False);self.setCentralWidget(split)
+        split.addWidget(self.build_sidebar());split.addWidget(self.build_workspace());split.setStretchFactor(1,1);split.setSizes([285,1035])
         self.trace=None;self.depth=None;self.traces=[]
         self.trace_area.viewport().installEventFilter(self)
-        self.note=QLabel('');self.note.setObjectName('muted');rl.addWidget(self.note);split.addWidget(right);split.setSizes([270,970])
         menu=self.menuBar().addMenu('File')
-        for title,fn in [('Choose folder…',self.choose_folder),('Refresh',self.scan),('Reset view',self.reset_view),('Save image…',self.save_image),('Recording details…',self.details)]:menu.addAction(title).triggered.connect(fn)
+        for title,fn in [('Choose folder…',self.choose_folder),('Refresh',self.scan),('Reset view',self.reset_current_view),('Save image…',self.save_image),('Recording details…',self.details)]:
+            action=menu.addAction(title);action.triggered.connect(lambda _=False,fn=fn:fn())
+            if title=='Reset view':action.setShortcut(QKeySequence('Ctrl+0'))
         from sharing_ui import export_markings, import_markings, use_local_markings, choose_markings_copy
         menu.addSeparator()
-        menu.addAction('Export all markings…').triggered.connect(lambda:export_markings(self))
+        menu.addAction('Export everything…').triggered.connect(lambda:export_markings(self))
         menu.addAction('Import markings…').triggered.connect(lambda:import_markings(self))
         menu.addAction('Choose saved markings…').triggered.connect(lambda:choose_markings_copy(self))
         menu.addAction('Use my local markings').triggered.connect(lambda:use_local_markings(self))
+        self.build_go_menu();self.update_header()
         QTimer.singleShot(0,self.scan)
+    def fit_window(self):
+        screen=self.screen().availableGeometry();self.resize(min(1320,screen.width()-40),min(880,screen.height()-60))
+    def build_sidebar(self):
+        """Which recordings to list, the list, and what applies to the whole library."""
+        left,ll=page();left.setMinimumWidth(230)
+        self.search=QLineEdit(placeholderText='Search patients…',clearButtonEnabled=True);self.search.textChanged.connect(self.filter);ll.addWidget(self.search)
+        shown=QHBoxLayout();shown.setSpacing(1)
+        self.show_all=QPushButton('All');self.only_good=QPushButton('Good');self.only_bad=QPushButton('Bad');self.show_movement=QPushButton('Movement')
+        self.show_all.setToolTip('Every recording.')
+        self.only_good.setToolTip('Recordings marked good.')
+        self.only_bad.setToolTip('Recordings not marked good, including rejected units.')
+        self.show_movement.setToolTip('Recordings with movement marked on EMG, good or not.')
+        for place,button in zip(('first','middle','middle','last'),(self.show_all,self.only_good,self.only_bad,self.show_movement)):
+            button.setObjectName('segment');button.setProperty('place',place);button.setCheckable(True);button.setFocusPolicy(Qt.NoFocus);shown.addWidget(button,1)
+        self.show_all.setChecked(True);self.show_all.clicked.connect(self.clear_recording_filter)
+        for button in (self.only_good,self.only_bad,self.show_movement):button.toggled.connect(lambda checked,source=button:self.recording_filter_changed(source,checked))
+        ll.addLayout(shown)
+        types=QHBoxLayout();types.setSpacing(12);self.type_boxes={}
+        for suffix,label,tip in (('.map','MAP','Alpha Omega .map, 12 or 24 kHz.'),
+                                 ('.mpx','MPX','Alpha Omega .mpx, 44 kHz.'),
+                                 ('.plx','PLX','Plexon-format copies (UCSF_141 onward), converted from APM (20 kHz) or Alpha Omega (24 kHz).')):
+            box=QCheckBox(label);box.setChecked(True);box.setToolTip(tip);box.toggled.connect(self.format_changed);types.addWidget(box);self.type_boxes[suffix]=box
+        types.addStretch(1);ll.addLayout(types);self.filters_applied=self.filters()
+        self.tree=QTreeWidget(headerHidden=True,indentation=12);self.tree.currentItemChanged.connect(self.choose);self.tree.itemExpanded.connect(self.expanded);ll.addWidget(self.tree,1)
+        self.sort_total=QLabel('0 patients · 0 sorted neurons');self.sort_total.setObjectName('muted');self.sort_total.setWordWrap(False)
+        self.sort_total_help='Totals follow the filters, not the search. Each sorted channel in a recording counts as one neuron.'
+        self.sort_total.setToolTip(self.sort_total_help);ll.addWidget(self.sort_total)
+        self.export_button=QPushButton('Export everything');self.export_button.setToolTip('Save all markings, spike sorts and clinical data in one file.')
+        self.export_button.clicked.connect(self.export_all);ll.addWidget(self.export_button)
+        return left
+    def build_workspace(self):
+        """The open recording: what it is, one tab for each step, and its notes."""
+        right,rl=page();rl.setContentsMargins(16,12,16,8);rl.setSpacing(6)
+        header=QHBoxLayout();header.setSpacing(6);self.title=QLabel('Choose a patient');self.title.setObjectName('heading');self.title.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred);header.addWidget(self.title,1)
+        self.good_recording=QCheckBox('Good recording');self.good_recording.hide();self.good_recording.toggled.connect(self.mark_good);header.addWidget(self.good_recording)
+        self.rating_lock=QToolButton(text='Unlock');self.rating_lock.setToolTip('Allow one change to this rating.');self.rating_lock.hide();self.rating_lock.clicked.connect(self.toggle_rating_lock);header.addWidget(self.rating_lock)
+        header.addSpacing(14)
+        self.previous_button=QToolButton(text='‹');self.next_button=QToolButton(text='›');self.position=QLabel();self.position.setObjectName('position');self.position.setAlignment(Qt.AlignCenter)
+        self.previous_button.setToolTip('Previous recording (⌘[)');self.next_button.setToolTip('Next recording (⌘])')
+        self.previous_button.clicked.connect(lambda:self.step_recording(-1));self.next_button.clicked.connect(lambda:self.step_recording(1))
+        for widget in (self.previous_button,self.position,self.next_button):header.addWidget(widget)
+        for button in (self.previous_button,self.next_button):button.setObjectName('step')
+        self.next_patient_button=QPushButton('Next patient');self.next_patient_button.clicked.connect(self.next_patient);header.addWidget(self.next_patient_button)
+        head=QWidget();head.setLayout(header);header.setContentsMargins(0,0,0,0);head.setFixedHeight(34);rl.addWidget(head)
+        self.subtitle=QLabel('');self.subtitle.setObjectName('muted');rl.addWidget(self.subtitle)
+        self.tabs=QTabWidget();self.pages={};self.tabs.setDocumentMode(True);self.tabs.tabBar().setDrawBase(False);self.tabs.tabBar().setExpanding(False)
+        for name,label,tip in TABS:
+            tab=self.build_traces() if name=='traces' else TabPage()
+            if name!='traces':self.pages[name]=tab;tab.changed.connect(self.update_header)
+            self.tabs.setTabToolTip(self.tabs.addTab(tab,label),tip)
+        corner=QWidget();cl=QHBoxLayout(corner);cl.setContentsMargins(0,0,0,4);cl.setSpacing(6)
+        self.channel_picker=QComboBox();self.channel_picker.setToolTip('Spike channel to sort.')
+        self.channel_picker.activated.connect(lambda index:self.set_spike_channel(self.channel_picker.itemData(index)));cl.addWidget(self.channel_picker)
+        self.reset_heights_button=QToolButton(text='Reset heights');self.reset_heights_button.clicked.connect(self.reset_heights);self.reset_heights_button.hide();cl.addWidget(self.reset_heights_button)
+        self.reset_button=QToolButton(text='Reset view');self.reset_button.setToolTip('Undo zooming and moving on this tab (⌘0).');self.reset_button.clicked.connect(self.reset_current_view);self.reset_button.hide();cl.addWidget(self.reset_button)
+        self.tabs.setCornerWidget(corner,Qt.TopRightCorner);self.tabs.currentChanged.connect(self.tab_changed)
+        body=QSplitter(Qt.Vertical);body.setHandleWidth(6);body.setChildrenCollapsible(False);body.addWidget(self.tabs);body.addWidget(self.build_notes());body.setStretchFactor(0,1);body.setSizes([640,92]);rl.addWidget(body,1)
+        self.note=QLabel('');self.note.setObjectName('muted');rl.addWidget(self.note)
+        return right
+    def build_traces(self):
+        tab=QWidget();layout=QVBoxLayout(tab);layout.setContentsMargins(0,8,0,0);layout.setSpacing(8);tools=QHBoxLayout();tools.setSpacing(6)
+        self.channel_button=QToolButton(text='Channels');self.channel_button.setObjectName('menu');self.channel_button.setToolTip('Channels to show for this patient.');self.channel_button.setPopupMode(QToolButton.InstantPopup)
+        self.channel_menu=ChannelMenu(self.channel_button);self.channel_menu.aboutToShow.connect(self.load_available_channels);self.channel_button.setMenu(self.channel_menu)
+        self.channel_menu.channelToggled.connect(self.toggle_channel);self.channel_button.hide();tools.addWidget(self.channel_button)
+        self.span_editor=SpanEditor(self);self.span_editor.may_unlock=self.leave_sort
+        for update in (self.refresh_spike_sorts,self.refresh_sort_progress,self.span_range_changed):self.span_editor.changed.connect(update)
+        tools.addWidget(self.span_editor)
+        tools.addStretch(1);layout.addLayout(tools)
+        self.trace_area=QScrollArea();self.trace_area.setWidgetResizable(True);self.trace_area.setFrameShape(QFrame.NoFrame);self.trace_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff);trace_holder=QWidget()
+        plots_layout=QVBoxLayout(trace_holder);plots_layout.setContentsMargins(0,0,0,0);plots_layout.setSpacing(12);self.plots_layout=plots_layout
+        self.trace_layout=QVBoxLayout();self.trace_layout.setSpacing(12);plots_layout.addLayout(self.trace_layout,1)
+        self.trace_area.setWidget(trace_holder);layout.addWidget(self.trace_area,1)
+        self.trace_stack=QStackedWidget();self.trace_stack.addWidget(tab)  # An enlarged trace is added as a second page.
+        return self.trace_stack
+    def build_notes(self):
+        panel=QWidget();layout=QVBoxLayout(panel);layout.setContentsMargins(0,6,0,0);layout.setSpacing(4);row=QHBoxLayout()
+        self.notes_title=QLabel('NOTES');self.notes_title.setObjectName('subheading');row.addWidget(self.notes_title)
+        self.notes_status=QLabel('');self.notes_status.setObjectName('muted');row.addWidget(self.notes_status,1)
+        self.notes_save=QPushButton('Save');self.notes_save.clicked.connect(self.save_neuron_note);row.addWidget(self.notes_save);layout.addLayout(row)
+        self.notes_edit=QPlainTextEdit();self.notes_edit.setPlaceholderText('Add a note…');self.notes_edit.setMinimumHeight(44)
+        self.notes_edit.textChanged.connect(self.note_edited);layout.addWidget(self.notes_edit,1)
+        self.notes_edit.setEnabled(False);self.notes_save.setEnabled(False)
+        return panel
+    def build_go_menu(self):
+        menu=self.menuBar().addMenu('Go')
+        for number,(name,label,_) in enumerate(TABS,1):
+            action=menu.addAction(label);action.setShortcut(QKeySequence(f'Ctrl+{number}'));action.triggered.connect(lambda _=False,name=name:self.show_tab(name))
+        menu.addSeparator()
+        for title,keys,fn in (('Previous recording','Ctrl+[',lambda:self.step_recording(-1)),('Next recording','Ctrl+]',lambda:self.step_recording(1)),
+                              ('Next patient','Ctrl+Shift+N',self.next_patient)):
+            action=menu.addAction(title);action.setShortcut(QKeySequence(keys));action.triggered.connect(lambda _=False,fn=fn:fn())
+
+    # ---- tabs
+    def current_tab(self):return TABS[self.tabs.currentIndex()][0]
+    def show_tab(self,name):
+        index=next(i for i,tab in enumerate(TABS) if tab[0]==name)
+        if index!=self.tabs.currentIndex():self.tabs.setCurrentIndex(index)
+        else:self.fill_pages()
+    def tab_changed(self,_):
+        left,self.last_tab=self.last_tab,self.current_tab()
+        self.lock_rating();self.fill_pages()
+        # Under a filter, a recording edited on EMG spans stays listed until you leave that tab.
+        if left=='spans':QTimer.singleShot(0,self.refresh_filtered_list)
+    def schedule_fill(self):
+        if not self.filling:self.fill_timer.start()
+    def fill_pages(self):
+        """Open the review for the current recording in the tab on screen."""
+        if self.filling:return
+        self.filling=True
+        try:
+            name=self.current_tab();page=self.pages.get(name)
+            if page is not None:
+                need=self.tab_needs(name)
+                if need is None:need=getattr(self,f'load_{name}')()
+                if need is not None and page.dialog is None:page.show_message(*need)
+        finally:self.filling=False
+        self.update_header()
+    def tab_needs(self,name):
+        """What is missing before this tab can open, as a message with an optional button. None when it can open."""
+        if not self.patient:return ('Choose a patient',)
+        if name=='clinical':return None
+        if self.view is None:return (self.error or self.subtitle.text() or 'Choose a recording',)
+        if name in ('spans','spectra'):return None
+        if self.error:return (self.error,)
+        if not self.ready:return ('Loading…',)
+        if not self.spike_channels():return ('No spike channel shown. Tick one under Channels.','Go to Traces',lambda:self.show_tab('traces'))
+        if self.span_editor.span is None or self.span_editor.load_error:return ('Span unavailable. Reopen the recording.',)
+        if not self.span_editor.locked:return ('Lock the span first','Lock span',self.span_editor.toggle_lock)
+        if name=='features' and self.active_spike_channel not in self.spike_results:
+            return ('Sort this channel first','Go to Sort spikes',lambda:self.show_tab('sort'))
+        return None
+    def reviewing_spans(self):
+        """The EMG spans tab is on screen. There, as in the earlier Crop Data window, the rating changes with one click."""
+        page=self.pages['spans']
+        return (self.current_tab()=='spans' and page.dialog is not None and self.view is not None
+                and self.crop_dialog is not None and self.crop_dialog.view is not None
+                and self.flags.identity(self.crop_dialog.view)[0]==self.flags.identity(self.view)[0])
+    def update_header(self):
+        name=self.current_tab();rows=self.recording_items();row=self.recording_row()
+        shown=self.view is not None
+        for widget in (self.previous_button,self.position,self.next_button):widget.setVisible(shown)
+        if row is not None:
+            hidden=len(self.catalog.get(self.patient,[]))-len(self.patient_files(self.patient))
+            self.position.setText(f'{row+1} of {len(rows)}'+(' · filtered' if hidden else ''))
+            self.position.setToolTip('Some recordings are hidden by the filters.' if hidden else '')
+        else:self.position.setText('');self.position.setToolTip('')
+        self.previous_button.setEnabled(bool(row));self.next_button.setEnabled(row is not None and row+1<len(rows))
+        following=self.next_patient_name();self.next_patient_button.setVisible(self.patient is not None);self.next_patient_button.setEnabled(following is not None)
+        self.next_patient_button.setToolTip(f'{following} (⇧⌘N)' if following else 'This is the last patient listed.')
+        live=self.reviewing_spans();self.good_recording.setVisible(shown);self.rating_lock.setVisible(shown and not live);self.good_recording.setEnabled(live or self.rating_unlocked)
+        self.channel_button.setVisible(shown);self.update_resets()
+        channels=self.spike_channels() if shown else []
+        self.channel_picker.setVisible(name in ('sort','features') and len(channels)>1)
+        if [self.channel_picker.itemData(i) for i in range(self.channel_picker.count())]!=[c.key for c in channels]:
+            self.channel_picker.clear()
+            for channel in channels:self.channel_picker.addItem(channel.name,channel.key)
+        self.channel_picker.setCurrentIndex(next((i for i,c in enumerate(channels) if c.key==self.active_spike_channel),-1))
+
+    # ---- moving between recordings
+    def patient_item(self,name=None):
+        wanted=('patient',name or self.patient)
+        return next((self.tree.topLevelItem(i) for i in range(self.tree.topLevelItemCount()) if self.tree.topLevelItem(i).data(0,Qt.UserRole)==wanted),None)
+    def recording_items(self):
+        parent=self.patient_item() if self.patient else None
+        items=[parent.child(i) for i in range(parent.childCount())] if parent is not None else []
+        return [item for item in items if (item.data(0,Qt.UserRole) or ('',))[0]=='view' and not item.isHidden()]
+    def recording_row(self):
+        if self.view is None:return None
+        active=self.flags.identity(self.view)[0]
+        return next((i for i,item in enumerate(self.recording_items()) if self.flags.identity(self.views[item.data(0,Qt.UserRole)[1]])[0]==active),None)
+    def step_recording(self,step):
+        rows=self.recording_items();row=self.recording_row()
+        if row is not None and 0<=row+step<len(rows):self.tree.setCurrentItem(rows[row+step])
+    def select_current_item(self):
+        """Point the list at the open recording, for example after a move was refused."""
+        row=self.recording_row();item=self.recording_items()[row] if row is not None else self.patient_item() if self.patient else None
+        self.tree.blockSignals(True);self.tree.setCurrentItem(item);self.tree.blockSignals(False)
+    def next_patient_name(self):
+        patients=[]
+        for index in range(self.tree.topLevelItemCount()):
+            item=self.tree.topLevelItem(index);data=item.data(0,Qt.UserRole)
+            if not item.isHidden() and data and data[0]=='patient':patients.append(data[1])
+        if self.patient not in patients:return None
+        index=patients.index(self.patient)+1
+        return patients[index] if index<len(patients) else None
+    def next_patient(self):
+        name=self.next_patient_name()
+        if name is not None:self.open_patient(name)
+    def leave_sort(self):
+        """Ask before a sort or review notes that were never saved are lost."""
+        if self.sort_dialog is None or not self.sort_dialog.has_unsaved():return True
+        if in_window.ask(self,'Unsaved sort',f'{self.sort_dialog.channel.name} has not been saved. Accept or reject the unit to save it.',('Keep sorting','Discard'))!=1:return False
+        self.cancel_spike_sorting();return True
+    def export_all(self):
+        if self.reviewing_spans():self.crop_dialog.export_json();return
+        from sharing_ui import export_markings
+        export_markings(self)
     def eventFilter(self,watched,event):
         if event.type()==QEvent.Wheel and watched is not self.trace_area.viewport():
             plot=next((trace for trace in self.traces if watched is trace.viewport()),None)
@@ -217,40 +360,60 @@ class Viewer(QMainWindow):
                     return True
         if watched is self.trace_area.viewport() and event.type()==QEvent.Resize:
             self.size_trace_panels()
-        elif event.type()==QEvent.Wheel and watched is not self.trace_area.viewport():
-            bar=self.trace_area.verticalScrollBar()
-            if bar.maximum()>0 and not event.modifiers() & (Qt.ControlModifier|Qt.MetaModifier):
-                delta=event.pixelDelta().y() or event.angleDelta().y()/120*bar.singleStep()*3
-                if delta:
-                    bar.setValue(bar.value()-round(delta));event.accept();return True
         return super().eventFilter(watched,event)
     def size_trace_panels(self):
-        height=max(120,(self.trace_area.viewport().height()-4*12)//5)
-        for plot in self.traces+([self.depth] if self.depth is not None else []):
+        space=self.trace_area.viewport().height();height=max(180,(space-3*12)//4)
+        plots=self.traces+([self.depth] if self.depth is not None else [])
+        shown=[plot for plot in plots if not plot.isHidden()];resized=any(plot.height_key in self.plot_heights for plot in shown)
+        # Once a trace has its own height, the others keep the height they had, and any spare room is left at the bottom.
+        usual=max(height,(space-12*(len(shown)-1))//max(1,len(shown)))
+        for plot in plots:
             custom=self.plot_heights.get(plot.height_key)
             if custom:plot.setFixedHeight(custom)
+            elif resized:plot.setFixedHeight(usual)
             else:plot.setMinimumHeight(height);plot.setMaximumHeight(16777215)
+            plot.height_grip.reset.setVisible(bool(custom))
+        self.plots_layout.setStretchFactor(self.trace_layout,0 if resized else max(1,len(self.selected_channels)))
+        self.plots_layout.setStretch(self.plots_layout.count()-1,1 if resized else 0)
+        self.update_resets()
         self.trace_area.verticalScrollBar().setSingleStep(max(20,height//3))
     def set_plot_height(self,plot,height):
         if plot.height_key is None:return
         if height is None:self.plot_heights.pop(plot.height_key,None)
         else:self.plot_heights[plot.height_key]=height
         self.size_trace_panels()
+    def tab_review(self):
+        page=self.pages.get(self.current_tab());return page.dialog if page is not None else None
+    def update_resets(self):
+        name=self.current_tab();review=self.tab_review();heights=getattr(review,'heights',None)
+        self.reset_button.setVisible(self.view is not None and name in PLOT_TABS and (name=='traces' or review is not None))
+        self.reset_heights_button.setVisible(any(trace.height_key in self.plot_heights for trace in self.traces) if name=='traces' and self.view is not None and not self.recording_windows else heights is not None and heights.resized())
+    def reset_heights(self):
+        if self.current_tab()=='traces':self.plot_heights.clear();self.size_trace_panels()
+        else:self.tab_review().heights.reset()
+    def reset_current_view(self):
+        """Undo zooming and moving on the tab on screen."""
+        if self.current_tab()=='traces':
+            enlarged=next(iter(self.recording_windows.values()),None)
+            if enlarged is not None:enlarged.restore_view()
+            else:self.reset_view()
+        elif hasattr(self.tab_review(),'reset_view'):self.tab_review().reset_view()
     def plot(self):
         global pg
         if pg is None:
             import pyqtgraph as pg
-            pg.setConfigOptions(antialias=False,background='w',foreground=theme.MUTED)
-        p=pg.PlotWidget(background='w');p.setSizePolicy(QSizePolicy.Expanding,QSizePolicy.Ignored);p.setMinimumHeight(50);p.showGrid(x=True,y=True,alpha=.1);p.setMenuEnabled(False);p.getAxis('left').setWidth(70)
-        p.viewport().installEventFilter(self);p.height_key=None;p.height_grip=HeightGrip(p,self.set_plot_height)
-        p.setToolTip('Scroll to see more channels. Hold Control or Command while scrolling to zoom; hold Shift to zoom only in time. Double-click a non-electrode trace to inspect it in a larger window.')
-        for a in ('left','bottom'):p.getAxis(a).enableAutoSIPrefix(False)
+            pg.setConfigOptions(antialias=False,background='w',foreground=theme.TEXT)
+        from plot_view import HeightGrip, PageScroll, new_plot
+        if self.page_scroll is None:self.page_scroll=PageScroll(self.trace_area)
+        p=new_plot();p.setSizePolicy(QSizePolicy.Expanding,QSizePolicy.Ignored);p.setMinimumHeight(50);p.getAxis('left').setWidth(70)
+        p.getViewBox().partners=lambda:[trace.getViewBox() for trace in self.traces]
+        p.viewport().installEventFilter(self);self.page_scroll.watch(p);p.height_key=None;p.height_grip=HeightGrip(p,self.set_plot_height)
         p.scene().sigMouseClicked.connect(lambda event,plot=p:self.select_spike_channel(plot) if event.button()==Qt.LeftButton else None)
         return p
     def ensure_plots(self):
         if self.trace is not None:return
         self.trace=self.plot();self.trace.setLabel('left','Amplitude');self.trace.setLabel('bottom','Recorded time (s)');self.trace_layout.addWidget(self.trace,1);self.traces=[self.trace]
-        self.depth=self.plot();self.depth.setLabel('left','Depth (mm)');self.depth.setLabel('bottom','Recorded time (s)');self.depth.setXLink(self.trace);self.depth.setMouseEnabled(x=False,y=False);self.depth.height_key=('depth',);self.plots_layout.addWidget(self.depth,1);self.plots_layout.addStretch(0);self.depth.hide()
+        self.depth=self.plot();self.depth.setLabel('left','Depth (mm)');self.depth.setLabel('bottom','Recorded time (s)');self.depth.setXLink(self.trace);self.depth.height_key=('depth',);self.plots_layout.addWidget(self.depth,1);self.plots_layout.addStretch(0);self.depth.hide()
     def submit(self,key,fn,callback,pool=None):
         revision=self.revisions.get(key,0)+1;self.revisions[key]=revision;self.callbacks[key]=callback
         task=Task(key,revision,fn);task.signals.done.connect(self.done);(pool or self.pool).start(task)
@@ -271,21 +434,23 @@ class Viewer(QMainWindow):
         if key=='crop_emg' and error:
             if self.crop_dialog:self.crop_dialog.message.setText(f'Could not load EMG: {error}')
             return
+        if key=='emg_movement' and error:
+            if self.crop_dialog:self.crop_dialog.message.setText(f'Could not check EMG for movement: {error}')
+            return
         if key=='labels' and error:
             self.labels_pending=False;self.label_error=error;self.update_channel_menu();return
         if key=='quality' and error:
             self.quality_pending=False;self.channel_error=error;self.update_channel_menu()
-            self.rebuild_traces();self.note.setText('Automatic channel check failed — open Channels to retry.')
+            self.rebuild_traces();self.note.setText('Channel check failed. Open Channels to retry.')
             return
-        if error:self.error=error;self.note.setText(error);return
+        if error:self.error=error;self.note.setText(error);self.schedule_fill();return
         self.callbacks[key](result)
     def clear(self):
-        if not self.save_neuron_note():return False
+        if not self.save_neuron_note() or not self.leave_sort():QTimer.singleShot(0,self.select_current_item);return False
         self.revisions['notch']=self.revisions.get('notch',0)+1
-        for window in list(self.recording_windows.values()):window.close()
-        self.recording_windows.clear()
-        self.cancel_features();self.feature_button.hide();self.feature_button.setEnabled(False)
-        self.cancel_spike_sorting();self.spike_results={};self.spike_store_error='';self.active_spike_channel=None;self.sort_button.hide()
+        self.close_enlarged()
+        self.cancel_features();self.features_ready=False
+        self.cancel_spike_sorting();self.spike_results={};self.spike_store_error='';self.active_spike_channel=None;self.sort_ready=False
         self.span_editor.clear()
         self.trace_timer.stop()
         self.revisions['trace']=self.revisions.get('trace',0)+1;self.view=None;self.ready=False;self.error='';self.loaded=[]
@@ -293,19 +458,20 @@ class Viewer(QMainWindow):
         self.revisions['labels']=self.revisions.get('labels',0)+1
         self.auto_channels=True;self.quality_pending=False;self.channel_quality={};self.labels_pending=False;self.label_error=''
         self.available_channels=[];self.selected_channels=[];self.loaded_by_channel={};self.channels_complete=False;self.channel_error='';self.pending_channel_selection=None;self.channel_preferences=None;self.channel_roles={}
-        self.channel_button.hide();self.channel_menu.clear();self.spectra_button.hide();self.crop_button.hide();self.clinical_button.hide();self.crop_span=None
-        if self.spectrum_dialog is not None:self.spectrum_dialog.close();self.spectrum_dialog=None
-        self.lock_rating();self.rating_lock.hide()
-        self.good_recording.blockSignals(True);self.good_recording.setChecked(False);self.good_recording.blockSignals(False);self.good_recording.hide();self.good_saved=False
+        self.channel_menu.clear();self.crop_span=None
+        self.pages['spectra'].close_dialog()
+        self.lock_rating()
+        self.good_recording.blockSignals(True);self.good_recording.setChecked(False);self.good_recording.blockSignals(False);self.good_saved=False
         self.clear_traces()
         if self.depth is not None:self.depth.clear();self.depth.hide()
         self.note.clear()
         self.notes_edit.blockSignals(True);self.notes_edit.clear();self.notes_edit.blockSignals(False)
         self.notes_edit.setEnabled(False);self.notes_save.setEnabled(False);self.notes_status.clear()
+        self.update_header();self.schedule_fill()
         return True
     def note_edited(self):
         self.notes_save.setEnabled(self.view is not None and self.notes_edit.toPlainText()!=self.saved_note)
-        self.notes_status.setText('Unsaved changes' if self.notes_save.isEnabled() else 'Saved')
+        self.notes_status.setText('Not saved yet' if self.notes_save.isEnabled() else 'Saved')
     def load_neuron_note(self):
         try:self.saved_note=NeuronNotes(self.flags).load(self.view)
         except (OSError,sqlite3.Error,ValueError,TypeError) as error:
@@ -319,8 +485,8 @@ class Viewer(QMainWindow):
         value=self.notes_edit.toPlainText()
         try:NeuronNotes(self.flags).save(self.view,value)
         except (OSError,sqlite3.Error,ValueError,TypeError) as error:
-            QMessageBox.warning(self,'Cannot save neuron note',f'Could not save this note to {self.flags.path}:\n{error}')
-            self.notes_status.setText('Save failed — note is still unsaved')
+            in_window.warn(self,'Cannot save neuron note',f'Could not save this note to {self.flags.path}:\n{error}')
+            self.notes_status.setText('Not saved')
             return False
         self.saved_note=value;self.notes_save.setEnabled(False);self.notes_status.setText('Saved')
         return True
@@ -329,23 +495,29 @@ class Viewer(QMainWindow):
         self.span_editor.set_plots([])
         for trace in self.traces:
             if hasattr(trace,'spike_overlay'):trace.spike_overlay.clear()
-        for trace in self.traces[1:]:
-            trace.setXLink(None);self.trace_layout.removeWidget(trace);trace.close();trace.deleteLater()
+        for trace in self.traces[1:]:self.put_away(trace)
         self.traces=[self.trace];self.plot_keys=[];self.trace.clear();self.trace.recording_pieces=None;self.trace.setTitle('');self.trace.showAxis('bottom');self.trace.height_key=None
+    def put_away(self,trace):
+        """Keep a plot for the next recording, which needs about as many. Making one takes longer than drawing in it."""
+        trace.setXLink(None);self.trace_layout.removeWidget(trace);trace.hide()
+        # One whose menu was opened may have settings of its own, so it goes.
+        if len(self.spare_plots)>=64 or trace.getViewBox().menu is not None:trace.close();trace.deleteLater();return
+        if hasattr(trace,'spike_overlay'):trace.spike_overlay.clear()
+        trace.clear();trace.recording_pieces=None;trace.height_key=None;self.spare_plots.append(trace)
     def type_shown(self,path):
         box=self.type_boxes.get(Path(path).suffix.lower());return box is None or box.isChecked()
     def scan(self):
-        if not self.save_neuron_note():return
-        imported=library_paths.active_workspace()!=library_paths.TEST_WORKSPACE
-        self.setWindowTitle('Viz Test — '+('Imported markings · '+library_paths.active_workspace().name if imported else 'Read-only recordings'))
-        if self.crop_dialog:self.crop_dialog.close()
+        if not self.save_neuron_note() or not self.leave_sort():return
+        imported=library_paths.active_workspace()!=library_paths.WORKSPACE
+        self.setWindowTitle('Viz — '+('Imported markings · '+library_paths.active_workspace().name if imported else 'Read-only recordings'))
+        self.pages['spans'].close_dialog()
         self.catalog_loaded=False;self.sort_progress={}
         self.sort_total.setText('Finding patients…')
         if not self.clear():return
         self.catalog={};self.patient=None;self.tree.clear()
         if self.flags:self.flags.close()
         self.flags=RecordingFlags(self.root)
-        self.trace_cache.clear();self.trace_cache_bytes=0
+        self.trace_cache.clear()
         try:
             cache_root=library_paths.cache_dir(self.root) if library_paths.is_library(self.root) else None
             self.source_cache=reader.SourceCache(cache_root/'reader-cache.sqlite3',lazy=True) if cache_root else None
@@ -367,12 +539,23 @@ class Viewer(QMainWindow):
         self.hemisphere_files={path:entry for patient in patients.values() for path,entry in patient['files'].items()}
     def recording_hemisphere(self,view):
         return hemispheres.record(self.hemispheres,self.patient,self.root,view.sources[0].path)
+    def short_label(self,view):
+        """The recording's name without the patient ID that the list already shows above it."""
+        name=view.label;prefix=f'{self.patient}_'
+        return name[len(prefix):] if self.patient and name.startswith(prefix) else name
     def recording_text(self,view):
         mark=hemispheres.mark(self.recording_hemisphere(view))
         return (f'{mark} · ' if mark else '')+view.label
     def show_hemisphere(self,view):
-        entry=self.recording_hemisphere(view)
-        self.subtitle.setText(hemispheres.text(entry) if entry else '')
+        entry=self.recording_hemisphere(view);sorted_now=self.spike_results.get(self.active_spike_channel)
+        about=[self.targets.get(self.patient,{}).get('label','Unknown'),hemispheres.text(entry) if entry else '',
+               '/'.join(sorted({s.path.suffix[1:].upper() for s in view.sources})),f'{view.duration:.1f} s']
+        if sorted_now is not None:
+            channel=next(c for c in self.selected_channels if c.key==self.active_spike_channel)
+            try:review=UnitAcceptanceStore(self.flags).load(view,channel)
+            except (OSError,sqlite3.Error,ValueError,TypeError):review=None
+            about.append(f'{channel.name}: {len(sorted_now.spike_times):,} spikes, '+(review.decision.replace('_',' ') if review else 'needs review'))
+        self.subtitle.setText(' · '.join(text for text in about if text))
         self.subtitle.setToolTip(hemispheres.tooltip(entry) if entry else '')
     def patient_label(self,name):
         kinds='/'.join(s[1:].upper() for s in sorted({p.suffix.lower() for p in self.catalog.get(name,[])}))
@@ -384,15 +567,15 @@ class Viewer(QMainWindow):
         tooltip=patient_targets.tooltip(self.targets.get(name,{}))
         sides=Counter(entry.get('side') or 'unknown' for entry in self.hemispheres.get(name,{}).get('files',{}).values())
         if sides:tooltip+='\n\nRecorded hemisphere: '+', '.join(f'{sides[s]} {s.lower()}' for s in ('Left','Right','unknown') if sides[s])+' recordings.'
-        if count:tooltip+=f'\n\n{count} spike-sorted recording'+('s' if count!=1 else '')+' in the current filters (at least one channel saved per recording).'
+        if count:tooltip+=f'\n\n{count} spike-sorted recording'+('s' if count!=1 else '')+' in the current filters.'
         item.setToolTip(0,tooltip);self.color_sorted_item(item,count>0)
     def color_sorted_item(self,item,sorted):
-        item.setForeground(0,QBrush(self.sorted_color) if sorted else QBrush())
         item.setIcon(0,self.sorted_icon if sorted else QIcon())
     def label_recording(self,item,view):
         entry=self.sort_progress.get(self.flags.identity(view)[0]);count=len(entry['channels']) if entry else 0
         side=self.recording_hemisphere(view)
-        item.setText(0,self.recording_text(view));self.color_sorted_item(item,count>0)
+        item.setData(0,Qt.UserRole+1,self.recording_text(view));mark=hemispheres.mark(side)
+        item.setText(0,(f'{mark} · ' if mark else '')+self.short_label(view));self.color_sorted_item(item,count>0)
         tooltip='\n'.join(str(s.path) for s in view.sources)
         if side:tooltip+='\n\n'+hemispheres.tooltip(side)
         if count:tooltip+=f'\n\nSpike sorted · {count} channel'+('s' if count!=1 else '')+' saved'
@@ -435,7 +618,22 @@ class Viewer(QMainWindow):
             for other in (self.only_good,self.only_bad,self.show_movement):
                 if other is not source:
                     other.blockSignals(True);other.setChecked(False);other.blockSignals(False)
+        self.show_all.setChecked(not self.recording_filter_active())
         self.format_changed()
+    def clear_recording_filter(self):
+        self.show_all.setChecked(True)
+        active=next((button for button in (self.only_good,self.only_bad,self.show_movement) if button.isChecked()),None)
+        if active is not None:active.setChecked(False)
+    def filters(self):return [button.isChecked() for button in (self.only_good,self.only_bad,self.show_movement,*self.type_boxes.values())]
+    def refresh_filtered_list(self):
+        """Apply saved changes to a filtered list. Stay on this recording, or on the one that takes its place."""
+        if not self.catalog or not self.recording_filter_active() or self.flags is None:return
+        if self.sort_dialog is not None and self.sort_dialog.has_unsaved():return
+        shown=set(self.filtered_records);self.load_recording_filter(self.catalog)
+        if set(self.filtered_records)==shown:return
+        patient=self.patient;resume=(self.flags.identity(self.view)[0],self.recording_row()) if self.view is not None else None
+        self.list_patients(self.catalog)
+        if patient and self.patient_files(patient):self.resume_at=resume;self.open_patient(patient)
     def patient_files(self,name):
         if self.recording_filter_active():return self.filtered_files.get(name,[])
         return [p for p in self.catalog[name] if self.type_shown(p)]
@@ -481,8 +679,14 @@ class Viewer(QMainWindow):
         except (OSError,sqlite3.Error,ValueError,TypeError) as error:
             for box in (self.only_good,self.only_bad,self.show_movement):
                 box.blockSignals(True);box.setChecked(False);box.blockSignals(False)
-            QMessageBox.warning(self,'Cannot filter recordings',f'Could not read {self.flags.path}:\n{error}')
-    def format_changed(self):
+            self.show_all.setChecked(True);self.filters_applied=self.filters()
+            in_window.warn(self,'Cannot filter recordings',f'Could not read {self.flags.path}:\n{error}')
+    def format_changed(self,*_):
+        if self.catalog and (not self.save_neuron_note() or not self.leave_sort()):
+            for button,checked in zip((self.only_good,self.only_bad,self.show_movement,*self.type_boxes.values()),self.filters_applied):
+                button.blockSignals(True);button.setChecked(checked);button.blockSignals(False)
+            self.show_all.setChecked(not self.recording_filter_active());return
+        self.filters_applied=self.filters()
         if self.catalog:
             self.list_patients(self.catalog,refresh_progress=self.database_revision()!=self.progress_revision)
     def database_revision(self):
@@ -496,7 +700,7 @@ class Viewer(QMainWindow):
         self.load_recording_filter(catalog)
         self.revisions['library']=self.revisions.get('library',0)+1
         if not self.clear():return
-        if self.clinical_dialog:self.clinical_dialog.close()
+        self.pages['clinical'].close_dialog()
         self.patient=None;self.views=[];self.issues=[];self.title.setText('Choose a patient');self.subtitle.clear();self.subtitle.setToolTip('')
         self.catalog=catalog
         if refresh_progress:self.load_sort_progress()
@@ -509,7 +713,7 @@ class Viewer(QMainWindow):
         if not self.tree.topLevelItemCount():
             kind='movement' if self.show_movement.isChecked() else 'good' if self.only_good.isChecked() else 'bad'
             self.note.setText(f'No {kind} recordings match these filters.' if self.recording_filter_active() else 'No recordings match the ticked file types.')
-        self.catalog_loaded=True
+        self.catalog_loaded=True;self.update_header();self.schedule_fill()
     def expanded(self,item):
         data=item.data(0,Qt.UserRole)
         if data and data[0]=='patient' and data[1]!=self.patient:self.open_patient(data[1])
@@ -520,10 +724,9 @@ class Viewer(QMainWindow):
         if data[0]=='patient' and data[1]!=self.patient:self.open_patient(data[1])
         elif data[0]=='view':self.select_view(self.views[data[1]])
     def open_patient(self,name):
-        if self.crop_dialog and self.crop_dialog.patient!=name:self.crop_dialog.close()
         if not self.clear():return
-        self.patient=name;self.title.setText(self.patient_label(name));self.subtitle.setText('Loading original recordings…');self.subtitle.setToolTip('');self.views=[];self.crop_button.show();self.clinical_button.show()
-        if self.clinical_dialog and self.clinical_dialog.isVisible():self.clinical_dialog.show_patient(name)
+        if self.crop_dialog and self.crop_dialog.patient!=name:self.pages['spans'].close_dialog()
+        self.patient=name;self.title.setText(self.patient_label(name));self.subtitle.setText('Loading original recordings…');self.subtitle.setToolTip('');self.views=[]
         self.tree.blockSignals(True)
         for i in range(self.tree.topLevelItemCount()):
             item=self.tree.topLevelItem(i);matches=item.data(0,Qt.UserRole)==('patient',name);item.takeChildren();QTreeWidgetItem(item,['Loading…' if matches else '']);item.setExpanded(matches)
@@ -542,15 +745,19 @@ class Viewer(QMainWindow):
             item=QTreeWidgetItem(parent);item.setData(0,Qt.UserRole,('view',i));self.label_recording(item,v);first=first or item
         self.label_patient(parent,self.patient)
         self.tree.blockSignals(False);self.filter()
+        resume,self.resume_at=self.resume_at,None
+        if first and resume:
+            identity,row=resume;rows=[parent.child(i) for i in range(parent.childCount())]
+            first=next((item for item,view in zip(rows,self.views) if self.flags.identity(view)[0]==identity),rows[min(row or 0,len(rows)-1)])
         if first:self.tree.setCurrentItem(first)
-        else:self.subtitle.setText('No recordings found.')
+        else:self.subtitle.setText('No recordings found.');self.update_header();self.schedule_fill()
     def select_view(self,view):
         self.ensure_plots()
         if not self.clear():return
-        self.view=view;self.title.setText(f'{self.patient_label(self.patient)} · {self.recording_text(view)}');self.show_hemisphere(view)
+        name=Path(view.label).stem;self.view=view;self.title.setText(name if name.startswith(self.patient) else f'{self.patient} · {name}');self.show_hemisphere(view)
         try:self.channel_roles=ChannelRoleStore(self.flags).load(view)
         except (OSError,sqlite3.Error,ValueError,TypeError) as error:
-            QMessageBox.warning(self,'Cannot load channel labels',str(error));self.channel_roles={}
+            in_window.warn(self,'Cannot load channel labels',str(error));self.channel_roles={}
         try:self.crop_span=CropStore(self.flags).effective_crop(view)
         except (OSError,sqlite3.Error,ValueError,TypeError):self.crop_span=None
         self.load_neuron_note()
@@ -562,20 +769,19 @@ class Viewer(QMainWindow):
             self.auto_channels=self.flags.automatic_channels(view)
         except (OSError,sqlite3.Error,ValueError,TypeError) as error:
             self.auto_channels=False
-            QMessageBox.warning(self,'Cannot load channel selection',f'Could not read {self.flags.path}:\n{error}')
+            in_window.warn(self,'Cannot load channel selection',f'Could not read {self.flags.path}:\n{error}')
         self.channel_preferences=saved
         self.quality_pending=self.auto_channels
         self.channel_quality=self.quality_cache.get(self.quality_signature(view),{})
         self.available_channels=list(view.channels)
         self.selected_channels=[c for c in view.channels if saved is None or self.flags.channel_selector(c.key) in saved]
         if not self.auto_channels and saved is not None and saved-{self.flags.channel_selector(c.key) for c in view.channels}:self.pending_channel_selection=saved
-        self.channel_button.show();self.spectra_button.show();self.crop_button.show();self.clinical_button.show();self.load_labels();self.update_channel_menu()
+        self.load_labels();self.update_channel_menu();self.update_header();self.schedule_fill()
         if self.auto_channels:
             self.trace.setXRange(0,max(view.duration,1e-9),padding=0)
-            self.note.setText('Choosing channels once for this patient…');self.load_available_channels()
-        else:
-            self.rebuild_traces(reset=True)
-            if self.pending_channel_selection is not None:self.ready=False;self.load_available_channels()
+            self.note.setText('Choosing channels…');self.load_available_channels()
+        elif self.pending_channel_selection is not None:self.load_available_channels()
+        else:self.rebuild_traces(reset=True)
     def update_channel_menu(self):
         selected={c.key for c in self.selected_channels};self.channel_menu.clear()
         labels={}
@@ -592,11 +798,11 @@ class Viewer(QMainWindow):
                 label+=' · '+quality.label
             votes=self.channel_votes.get(self.patient,{}).get(self.flags.channel_selector(channel.key))
             if votes:tooltip+=f'\nOne-off choice: looked neural in {votes[0]}/{votes[1]} sampled recordings of this patient.'
-            self.channel_menu.add_channel(label,channel.key,channel.key in selected,tooltip,QUALITY_COLORS.get(quality.verdict) if quality else None)
-        if self.labels_pending:self.channel_menu.add_note('Checking every channel over the entire recording…')
-        elif self.label_error:self.channel_menu.add_note('Channel check failed — reopen the recording to retry',self.label_error)
-        if self.quality_pending:self.channel_menu.add_note('Choosing channels once for this patient…')
-        elif self.channels_complete and self.channel_error:self.channel_menu.add_note('Automatic check failed — reopen to retry',self.channel_error)
+            self.channel_menu.add_channel(label,channel.key,channel.key in selected,tooltip,theme.QUALITY_TEXT.get(quality.verdict) if quality else None)
+        if self.labels_pending:self.channel_menu.add_note('Checking channels…')
+        elif self.label_error:self.channel_menu.add_note('Channel check failed. Reopen the recording.',self.label_error)
+        if self.quality_pending:self.channel_menu.add_note('Choosing channels…')
+        elif self.channels_complete and self.channel_error:self.channel_menu.add_note('Check failed. Reopen to retry.',self.channel_error)
         if not self.channels_complete:
             self.channel_menu.add_note('Other channels load when opened')
         elif not self.available_channels:
@@ -615,7 +821,7 @@ class Viewer(QMainWindow):
             self.selected_channels=[c for c in self.available_channels if self.flags.channel_selector(c.key) in self.pending_channel_selection]
             self.pending_channel_selection=None
         self.channels_complete=True;self.update_channel_menu();self.update_spectra()
-        if restoring:self.rebuild_traces()
+        if restoring:self.rebuild_traces(reset=True)
         if self.auto_channels:self.check_channel_quality()
     @staticmethod
     def quality_signature(view):
@@ -631,97 +837,82 @@ class Viewer(QMainWindow):
             if self.view is not view:return
             self.channel_quality=self.quality_cache[signature];self.update_channel_menu();self.update_spectra()
         self.submit('labels',lambda:channel_quality.label(view,cache,lambda:revision!=self.revisions.get('labels'),store),loaded,self.quality_pool)
-    def open_spectra(self):
-        if not self.view:return
+    def open_spectra(self):self.show_tab('spectra')
+    def open_clinical(self):self.show_tab('clinical')
+    def open_crop_data(self):self.show_tab('spans')
+    def open_spike_sorting(self):self.show_tab('sort')
+    def open_features(self):self.show_tab('features')
+    def load_spectra(self):
         self.load_available_channels()
-        if self.spectrum_dialog is None:
-            from spectrum_ui import SpectrumDialog
-            self.spectrum_dialog=SpectrumDialog(self)
-            self.spectrum_dialog.requestNotched.connect(self.prepare_notched_spectra)
-            self.spectrum_dialog.saveLabels.connect(self.save_channel_labels)
-            def finished(_):
-                self.revisions['notch']=self.revisions.get('notch',0)+1
-                self.spectrum_dialog=None
-            self.spectrum_dialog.finished.connect(finished)
-        self.update_spectra();self.spectrum_dialog.show();self.spectrum_dialog.raise_()
+        if self.spectrum_dialog is not None:return
+        from spectrum_ui import SpectrumDialog
+        dialog=SpectrumDialog(self);self.spectrum_dialog=dialog
+        dialog.requestNotched.connect(self.prepare_notched_spectra)
+        dialog.saveLabels.connect(self.save_channel_labels)
+        def finished(_):
+            self.revisions['notch']=self.revisions.get('notch',0)+1
+            if self.spectrum_dialog is dialog:self.spectrum_dialog=None
+            dialog.deleteLater()
+        dialog.finished.connect(finished)
+        self.update_spectra();self.pages['spectra'].mount(dialog)
     def save_channel_labels(self,assignments):
         if self.view is None or not is_plx(self.view):return
         try:ChannelRoleStore(self.flags).save(self.view,assignments)
         except (OSError,sqlite3.Error,ValueError,TypeError) as error:
-            QMessageBox.warning(self.spectrum_dialog or self,'Channel labels not saved',str(error));return
+            in_window.warn(self.spectrum_dialog or self,'Channel labels not saved',str(error));return
         self.channel_roles=dict(assignments)
         self.update_spectra();self.refresh_spike_sorts();self.apply_crop_view()
         if self.crop_dialog is not None and self.crop_dialog.view is not None:
             self.crop_dialog.select_recording(self.crop_dialog.recordings.currentRow())
-    def open_clinical(self):
-        if not self.patient:return
+    def load_clinical(self):
         from clinical_data import ClinicalDialog
-        if self.clinical_dialog is None:self.clinical_dialog=ClinicalDialog(self)
-        self.clinical_dialog.show_patient(self.patient);self.clinical_dialog.show();self.clinical_dialog.raise_()
-    def open_crop_data(self):
-        if not self.patient:return
+        if self.clinical_dialog is not None:self.clinical_dialog.show_patient(self.patient);return
+        dialog=ClinicalDialog(self);self.clinical_dialog=dialog;dialog.show_patient(self.patient)
+        def finished(_):
+            if self.clinical_dialog is dialog:self.clinical_dialog=None
+            dialog.deleteLater()
+        dialog.finished.connect(finished);self.pages['clinical'].mount(dialog)
+    def load_spans(self):
         if self.crop_dialog:
-            if self.view is not None:
-                active=self.flags.identity(self.view)[0]
-                index=next((i for i,view in enumerate(self.crop_dialog.views)
-                            if self.flags.identity(view)[0]==active),-1)
-                if index>=0 and index!=self.crop_dialog.recordings.currentRow():
-                    self.crop_dialog.recordings.setCurrentRow(index)
-            self.crop_dialog.raise_();self.crop_dialog.activateWindow();return
+            active=self.flags.identity(self.view)[0]
+            index=next((i for i,view in enumerate(self.crop_dialog.views)
+                        if self.flags.identity(view)[0]==active),-1)
+            if index>=0 and index!=self.crop_dialog.recordings.currentRow():
+                self.crop_dialog.recordings.setCurrentRow(index)
+            return
         from crop_ui import CropDialog
         try:views,_=reader.recordings(self.catalog[self.patient],self.source_cache)
-        except (OSError,sqlite3.Error,ValueError,TypeError) as error:
-            QMessageBox.warning(self,'Cannot open Crop Data',str(error));return
+        except (OSError,sqlite3.Error,ValueError,TypeError) as error:return (f'Cannot open the EMG spans: {error}',)
         dialog=CropDialog(self,views);self.crop_dialog=dialog
         def finished(_):
             dialog.emg_revision+=1
             self.revisions['crop_emg']=self.revisions.get('crop_emg',0)+1
             if self.crop_dialog is dialog:self.crop_dialog=None
             dialog.deleteLater()
-            if self.show_movement.isChecked() or (dialog.good_filter_changed and self.recording_filter_active()):self.list_patients(self.catalog)
-        dialog.finished.connect(finished);dialog.show()
+            QTimer.singleShot(0,self.refresh_filtered_list)
+        dialog.finished.connect(finished);self.pages['spans'].mount(dialog)
     def show_crop_recording(self,view):
         identity=self.flags.identity(view)[0]
-        spectra_geometry=self.spectrum_dialog.geometry() if self.spectrum_dialog is not None else None
         if self.view is None or self.flags.identity(self.view)[0]!=identity:self.select_view(view)
         if self.view is None or self.flags.identity(self.view)[0]!=identity:return False
-        selected_item=None
-        for index,candidate in enumerate(self.views):
-            if self.flags.identity(candidate)[0]!=identity:continue
-            for i in range(self.tree.topLevelItemCount()):
-                parent=self.tree.topLevelItem(i)
-                if parent.data(0,Qt.UserRole)!=('patient',self.patient):continue
-                for j in range(parent.childCount()):
-                    child=parent.child(j)
-                    if child.data(0,Qt.UserRole)==('view',index):
-                        selected_item=child;break
-                break
-            break
-        self.tree.blockSignals(True);self.tree.setCurrentItem(selected_item);self.tree.blockSignals(False)
-        if spectra_geometry is not None and self.spectrum_dialog is None:
-            self.open_spectra()
-            if self.spectrum_dialog is not None:self.spectrum_dialog.setGeometry(spectra_geometry)
-            if self.crop_dialog is not None:self.crop_dialog.raise_()
-        elif self.spectrum_dialog is not None:self.load_available_channels();self.update_spectra()
+        self.select_current_item();self.update_header()
         return True
     def span_range_changed(self):
         self.apply_crop_view()
         if (self.view is not None and self.crop_dialog is not None and self.crop_dialog.view is not None
                 and self.flags.identity(self.crop_dialog.view)[0]==self.flags.identity(self.view)[0]):
             self.crop_dialog.select_recording(self.crop_dialog.recordings.currentRow())
-
     def apply_crop_view(self,force=False):
         if self.view is None:return
         try:span=CropStore(self.flags).effective_crop(self.view)
         except (OSError,sqlite3.Error,ValueError,TypeError) as error:
-            QMessageBox.warning(self,'Cannot load crop',str(error));return
+            in_window.warn(self,'Cannot load crop',str(error));return
         if self.span_editor.view is self.view and not self.span_editor.locked:span=None
         if span==self.crop_span:
             if force:self.reset_view()
             return
         self.crop_span=span
-        for window in list(self.recording_windows.values()):window.close()
-        self.recording_windows.clear()
+        self.close_enlarged()
         self.reset_view()
     def update_spectra(self):
         if self.spectrum_dialog is None or not self.view:return
@@ -777,7 +968,7 @@ class Viewer(QMainWindow):
         try:self.flags.set_patient_visible_channels(self.view,selected)
         except (OSError,sqlite3.Error,ValueError,TypeError) as error:
             self.update_channel_menu()
-            QMessageBox.warning(self,'Channel selection not saved',f'Could not save to {self.flags.path}:\n{error}');return
+            in_window.warn(self,'Channel selection not saved',f'Could not save to {self.flags.path}:\n{error}');return
         self.channel_preferences=selected
         was_pending=self.quality_pending
         self.auto_channels=False;self.quality_pending=False;self.revisions['quality']=self.revisions.get('quality',0)+1
@@ -798,8 +989,7 @@ class Viewer(QMainWindow):
         self.span_editor.set_plots([])
         x_range=self.trace.getViewBox().viewRange()[0]
         self.revisions['trace']=self.revisions.get('trace',0)+1;self.ready=False;self.error=''
-        self.sort_button.setEnabled(False)
-        self.cancel_features();self.feature_button.setEnabled(False)
+        self.sort_ready=self.features_ready=False;self.cancel_features()
         self.plots_layout.setStretchFactor(self.trace_layout,max(1,len(self.selected_channels)))
         self.trace_layout.setSpacing(12)
         if reset:self.trace_area.verticalScrollBar().setValue(0)
@@ -810,31 +1000,33 @@ class Viewer(QMainWindow):
             self.loaded=[];self.loaded_by_channel={};self.ready=self.pending_channel_selection is None and not self.quality_pending
             self.span_editor.set_plots(self.traces)
             self.refresh_spike_sorts()
-            self.note.setText(self.view.sources[0].issue or ('No signals selected automatically. Open Channels to review.' if self.auto_channels else 'Choose channels above to show a signal.'));return
+            self.note.setText(self.view.sources[0].issue or ('No channels chosen. Open Channels.'));return
         previous=dict(zip(self.plot_keys,self.traces));blank=self.trace if not self.plot_keys else None
         traces=[];created=[]
+        self.plots_layout.setEnabled(False)  # Showing one plot would lay out all of those before it again.
         for i,channel in enumerate(self.selected_channels):
             trace=previous.pop(channel.key,None)
             if trace is None:
-                trace=blank or self.plot();blank=None;created.append(trace)
+                trace=blank or (self.spare_plots.pop() if self.spare_plots else self.plot());blank=None;created.append(trace)
                 trace.setLabel('bottom','Recorded time (s)')
             traces.append(trace);self.trace_layout.insertWidget(i,trace,1);trace.show();trace.height_key=channel.name
-            trace.setTitle(f'{channel.name} · {channel.fs/1000:g} kHz',color=theme.MUTED,size='11pt')
+            trace.setTitle(f'{channel.name} · {channel.fs/1000:g} kHz',color=theme.TEXT,size='12px')
             set_voltage_axis(trace,channel)
         for trace in traces:trace.setXLink(None)
         self.depth.setXLink(None);self.trace=traces[0];self.traces=traces
         self.plot_keys=[c.key for c in self.selected_channels]
         for trace,channel in zip(self.traces,self.selected_channels):trace.spike_channel_key=channel.key
-        for trace in previous.values():
-            trace.setXLink(None);self.trace_layout.removeWidget(trace);trace.close();trace.deleteLater()
+        for trace in previous.values():self.put_away(trace)
         for trace in traces[1:]:trace.setXLink(self.trace)
         self.depth.setXLink(self.trace)
         self.update_depth()
+        self.plots_layout.setEnabled(True);self.plots_layout.activate()
         if reset:self.reset_view()
         else:self.trace.setXRange(*x_range,padding=0)
         for trace in created:trace.enableAutoRange(axis='y');trace.getViewBox().setAutoVisible(y=True)
-        self.span_editor.set_plots(self.traces)
-        if any(c.pending for c in self.selected_channels):
+        self.span_editor.set_plots(self.traces);signature=self.quality_signature(self.view)
+        waiting=[c for c in self.selected_channels if c.pending and (signature,c.key) not in self.trace_cache]
+        if waiting and not self.decoded(waiting):
             self.note.setText(self.trace_loading_message(self.selected_channels));self.trace_timer.start()
         else:self.load_trace()
     def update_depth(self):
@@ -842,29 +1034,31 @@ class Viewer(QMainWindow):
         intervals=sorted({(p.start,p.end,p.depth) for c in self.selected_channels for p in c.parts if p.depth is not None})
         for start,end,depth in intervals:x.extend([start,end,np.nan]);y.extend([depth,depth,np.nan])
         self.depth.setVisible(bool(x))
-        if x:self.depth.plot(x,y,connect='finite',pen=pg.mkPen('#B57431',width=2));self.depth.enableAutoRange(axis='y')
-        for trace in self.traces:trace.showAxis('bottom')
+        if x:self.depth.plot(x,y,connect='finite',pen=pg.mkPen(theme.AMBER,width=2));self.depth.enableAutoRange(axis='y')
+        # The traces share one time axis, so only the last plot names it.
+        for trace in self.traces:trace.showAxis('bottom');trace.getAxis('bottom').showLabel(trace is self.traces[-1] and not x)
         self.size_trace_panels()
     def restore_good(self):
-        self.good_recording.show();self.rating_lock.show();self.lock_rating()
+        self.lock_rating()
         try:
             self.good_saved=self.flags.is_good(self.view)
         except (OSError,sqlite3.Error,ValueError) as error:
-            QMessageBox.warning(self,'Cannot load recording flag',f'Could not read {self.flags.path}:\n{error}');return
+            in_window.warn(self,'Cannot load recording flag',f'Could not read {self.flags.path}:\n{error}');return
         self.good_recording.blockSignals(True);self.good_recording.setChecked(self.good_saved);self.good_recording.blockSignals(False)
         self.sync_crop_good_recording()
     def sync_crop_good_recording(self):
         if self.crop_dialog is not None and self.view is not None:
             self.crop_dialog.sync_good_recording(self.view,self.good_saved)
     def lock_rating(self):
-        self.rating_unlocked=False;self.good_recording.setEnabled(False);self.rating_lock.setText('Unlock rating')
+        self.rating_unlocked=False;self.good_recording.setEnabled(self.reviewing_spans());self.rating_lock.setText('Unlock')
     def toggle_rating_lock(self):
         if self.view is None:return
         if self.rating_unlocked:self.lock_rating()
         else:
-            self.rating_unlocked=True;self.good_recording.setEnabled(True);self.rating_lock.setText('Lock rating')
+            self.rating_unlocked=True;self.good_recording.setEnabled(True);self.rating_lock.setText('Lock')
     def mark_good(self,good):
         if self.view is None:return
+        if self.reviewing_spans():self.crop_dialog.mark_good_recording(good);return
         if not self.rating_unlocked:
             self.good_recording.blockSignals(True);self.good_recording.setChecked(self.good_saved);self.good_recording.blockSignals(False)
             return
@@ -872,28 +1066,29 @@ class Viewer(QMainWindow):
         except (OSError,sqlite3.Error,ValueError) as error:
             self.good_recording.blockSignals(True);self.good_recording.setChecked(self.good_saved);self.good_recording.blockSignals(False)
             self.lock_rating()
-            QMessageBox.warning(self,'Recording flag not saved',f'Could not save to {self.flags.path}:\n{error}');return
+            in_window.warn(self,'Recording flag not saved',f'Could not save to {self.flags.path}:\n{error}');return
         self.good_saved=good;self.lock_rating();self.sync_crop_good_recording()
-        if self.recording_filter_active():self.list_patients(self.catalog)
+        self.refresh_filtered_list()
     def reset_view(self):
         if self.view and self.selected_channels:
             start=self.crop_span.start if self.crop_span else 0.
             end=self.crop_span.end if self.crop_span else max(self.view.duration,1/min(c.fs for c in self.selected_channels))
-            for trace in self.traces:trace.getViewBox().setLimits(
-                xMin=start if self.crop_span else None,xMax=end if self.crop_span else None)
             self.trace.setXRange(start,end,padding=0)
-            for trace in self.traces:trace.enableAutoRange(axis='y');trace.getViewBox().setAutoVisible(y=True)
-    def trace_loading_message(self,channels):
+            from plot_view import fit_height
+            for trace in self.traces:fit_height(trace);trace.getViewBox().setAutoVisible(y=True)
+            fit_height(self.depth)
+    def decoded(self,channels):
+        """Whether an earlier visit left the waveforms on disk, so that they open at once."""
         parts=[(p.source,p.channel_id) for c in channels for p in c.parts]
         parts.extend((s,c.key[1]) for c in channels for s,_ in c.pending)
-        if self.wave_cache and parts and all(self.wave_cache.contains(s,ch) for s,ch in parts):
-            return 'Opening cached traces…'
-        return 'Preparing traces…'
+        return bool(self.wave_cache and parts and all(self.wave_cache.contains(s,ch) for s,ch in parts))
+    def trace_loading_message(self,channels):
+        return 'Opening cached traces…' if self.decoded(channels) else 'Preparing traces…'
     def load_trace(self):
         if not self.view or not self.selected_channels:return
         channels=list(self.selected_channels);duration=self.view.duration
         try:
-            key=tuple((str(s.path),s.size,s.mtime_ns,s.ctime_ns) for s in self.view.sources)
+            key=self.quality_signature(self.view)
             for source in self.view.sources:
                 stat=source.path.stat()
                 if not reader.same_file((stat.st_size,stat.st_mtime_ns),(source.size,source.mtime_ns)):
@@ -915,13 +1110,7 @@ class Viewer(QMainWindow):
             self.update_depth()
             self.loaded_by_channel={c.key:p for c,p in zip(channels,pieces)}
             self.draw(pieces)
-            for cache_key,channel_pieces in zip(keys,pieces):
-                size=sum(p['x'].nbytes+p['y'].nbytes for p in channel_pieces)
-                if cache_key in self.trace_cache:self.trace_cache.move_to_end(cache_key)
-                elif size<=1_000_000_000:self.trace_cache[cache_key]=channel_pieces;self.trace_cache_bytes+=size
-            while self.trace_cache_bytes>1_000_000_000:
-                _,old=self.trace_cache.popitem(last=False)
-                self.trace_cache_bytes-=sum(p['x'].nbytes+p['y'].nbytes for p in old)
+            self.keep_traces(zip(keys,pieces))
         if len(cached)==len(channels):loaded([cached[k] for k in keys]);return
         self.note.setText(self.trace_loading_message([c for c,k in zip(channels,keys) if k not in cached]))
         wave_cache=self.wave_cache;source_cache=self.source_cache;revision=self.revisions.get('trace',0)+1
@@ -935,6 +1124,11 @@ class Viewer(QMainWindow):
                 fresh[channel.key]=reader.read_channel(channel,0.,duration,wave_cache)
             return [cached[k] if k in cached else fresh[c.key] for c,k in zip(channels,keys)]
         self.submit('trace',load,loaded)
+    def keep_traces(self,loaded):
+        for key,pieces in loaded:self.trace_cache[key]=pieces;self.trace_cache.move_to_end(key)
+        # Channels recorded together share their times, which count once.
+        while sum({id(a):a.nbytes for pieces in self.trace_cache.values() for p in pieces for a in (p['x'],p['y'])}.values())>1_000_000_000:
+            self.trace_cache.popitem(last=False)
     def draw(self,channel_pieces):
         for trace,pieces in zip(self.traces,channel_pieces):self.draw_trace(trace,pieces)
         self.loaded=[p for pieces in channel_pieces for p in pieces];self.ready=self.pending_channel_selection is None and not self.quality_pending;self.note.setText('No samples in this recording.' if not self.loaded else ('Depth unavailable' if self.depth.isHidden() else ''))
@@ -942,12 +1136,11 @@ class Viewer(QMainWindow):
         if self.crop_span:self.reset_view()
     def draw_trace(self,trace,pieces):
         if getattr(trace,'recording_pieces',None) is pieces:return
-        if not pieces:trace.setTitle(trace.getPlotItem().titleLabel.text+' · no recorded samples',color=theme.MUTED,size='11pt')
+        if not pieces:trace.setTitle(trace.getPlotItem().titleLabel.text+' · no recorded samples',color=theme.TEXT,size='12px')
         for item in list(trace.listDataItems()):trace.removeItem(item)
         trace.setClipToView(True);trace.setDownsampling(auto=True,mode='peak')
-        for p in pieces:
-            item=trace.plot(pen=pg.mkPen(theme.ACCENT,width=1),connect='all',skipFiniteCheck=True)
-            item.setData(p['x'],p['y'])
+        from plot_view import draw_curve
+        for p in pieces:draw_curve(trace,p['x'],p['y'],theme.ACCENT)
         trace.recording_pieces=pieces
     def spike_channels(self):
         if is_plx(self.view):
@@ -964,36 +1157,31 @@ class Viewer(QMainWindow):
         if self.view is None or not self.ready:return
         pieces=self.loaded_by_channel.get(channel.key)
         if not pieces:return
-        existing=self.recording_windows.get(channel.key)
-        if existing:
-            existing.raise_();existing.activateWindow();return
-        window=RecordingWindow(self.view.label,channel,pieces,self.view.duration,plot,self,crop_span=self.crop_span)
-        self.recording_windows[channel.key]=window
-        def finished(_):
-            if self.recording_windows.get(channel.key) is window:self.recording_windows.pop(channel.key,None)
-            window.deleteLater()
-        window.finished.connect(finished)
-        window.show()
+        self.close_enlarged()
+        window=RecordingWindow(self.view.label,channel,pieces,self.view.duration,plot,crop_span=self.crop_span)
+        self.recording_windows[channel.key]=window;window.closed.connect(self.close_enlarged)
+        self.trace_stack.addWidget(window);self.trace_stack.setCurrentWidget(window);window.plot.setFocus();self.update_resets()
+    def close_enlarged(self):
+        """Go back from an enlarged trace to all the traces."""
+        self.trace_stack.setCurrentIndex(0)
+        for window in self.recording_windows.values():self.trace_stack.removeWidget(window);window.hide();window.deleteLater()
+        self.recording_windows.clear();self.update_resets()
     def select_spike_channel(self,plot):
-        if plot not in self.traces:return
-        key=getattr(plot,'spike_channel_key',None)
-        if key in {c.key for c in self.spike_channels()}:
-            self.active_spike_channel=key;self.update_sort_button()
+        if plot in self.traces:self.set_spike_channel(getattr(plot,'spike_channel_key',None))
+    def set_spike_channel(self,key):
+        if key in {c.key for c in self.spike_channels()} and key!=self.active_spike_channel and self.leave_sort():
+            self.active_spike_channel=key;self.cancel_spike_sorting();self.cancel_features();self.show_hemisphere(self.view)
+        self.update_sort_button()
     def update_sort_button(self):
         channels=self.spike_channels()
         if self.active_spike_channel not in {c.key for c in channels}:self.active_spike_channel=channels[0].key if channels else None
         active=next((c for c in channels if c.key==self.active_spike_channel),None)
-        self.sort_button.setVisible(self.view is not None)
-        enabled=bool(active and self.ready and self.span_editor.locked and self.span_editor.span and not self.span_editor.load_error)
-        self.sort_button.setEnabled(enabled)
-        self.feature_button.setVisible(self.view is not None)
-        self.feature_button.setEnabled(enabled and self.active_spike_channel in self.spike_results)
-        self.feature_button.setToolTip(f'View features for the saved neuron in {active.name}.'
-                                      if self.feature_button.isEnabled() else 'Apply spike sorting for this channel and locked span first.')
-        self.sort_button.setToolTip(f'Sort {active.name} within the locked span. Click another spike plot to select it.' if enabled else 'Select a spike channel and lock the span before sorting.')
+        self.sort_ready=bool(active and self.ready and self.span_editor.locked and self.span_editor.span and not self.span_editor.load_error)
+        self.features_ready=self.sort_ready and self.active_spike_channel in self.spike_results
         for plot,channel in zip(self.traces,self.selected_channels):
-            color=theme.ACCENT if channel.key==self.active_spike_channel else theme.MUTED
-            plot.setTitle(f'{channel.name} · {channel.fs/1000:g} kHz',color=color,size='11pt')
+            color=theme.ACCENT if channel.key==self.active_spike_channel else theme.TEXT
+            plot.setTitle(f'{channel.name} · {channel.fs/1000:g} kHz',color=color,size='12px')
+        self.schedule_fill()
     def refresh_spike_sorts(self):
         from spike_sort_ui import SpikeOverlay
         self.cancel_features();self.spike_results={};self.update_sort_button()
@@ -1001,6 +1189,8 @@ class Viewer(QMainWindow):
             overlay=getattr(plot,'spike_overlay',None)
             if overlay:overlay.clear()
             plot.spike_sort_applied=False
+        # The span can be unlocked only after an unsaved sort is discarded, so this closes a preview of the old span.
+        if self.view and not self.span_editor.locked:self.cancel_spike_sorting()
         if not self.view or not self.ready or not self.span_editor.locked or self.span_editor.span is None:
             self.span_editor.refresh();return
         store=SpikeSortStore(self.flags)
@@ -1015,12 +1205,10 @@ class Viewer(QMainWindow):
             message=f'Could not load saved spike sorting: {error}'
             if message!=self.spike_store_error:self.spike_store_error=message;self.note.setText(message)
         self.span_editor.refresh()
-        self.update_sort_button()
-    def open_features(self):
+        self.update_sort_button();self.show_hemisphere(self.view)
+    def load_features(self):
         from feature_ui import FeatureDialog
-        self.update_sort_button()
-        if not self.feature_button.isEnabled():return
-        if self.feature_dialog:self.feature_dialog.raise_();return
+        if self.feature_dialog:return
         channel=next(c for c in self.spike_channels() if c.key==self.active_spike_channel)
         view=self.view;span=self.span_editor.span;pieces=self.loaded_by_channel[channel.key]
         store=FeatureStore(self.flags)
@@ -1030,7 +1218,7 @@ class Viewer(QMainWindow):
             saved=SpikeSortStore(self.flags).load(view,channel,span,preview=[])
             if saved is None:raise ValueError('Apply spike sorting before calculating features.')
         except (OSError,sqlite3.Error,ValueError,TypeError,KeyError) as error:
-            QMessageBox.warning(self,'Cannot calculate features',str(error));return
+            return (f'Cannot calculate features: {error}',)
         dialog=FeatureDialog(channel,span,self,pieces=pieces,saved_sort=saved);self.feature_dialog=dialog
         dialog.set_hemisphere(self.recording_hemisphere(view))
         def finished(_):
@@ -1044,7 +1232,7 @@ class Viewer(QMainWindow):
             except (OSError,sqlite3.Error,ValueError,TypeError) as error:
                 dialog.set_result(result,saved=False);dialog.failed(f'Calculated, but could not save: {error}');return
             dialog.set_result(result)
-        dialog.finished.connect(finished);dialog.show()
+        dialog.finished.connect(finished);self.pages['features'].mount(dialog)
         if cached is not None:dialog.set_result(cached)
         else:
             revision=self.revisions.get('features',0)+1
@@ -1057,14 +1245,14 @@ class Viewer(QMainWindow):
         if self.good_saved:return
         try:self.flags.set_good(view,self.patient,True)
         except (OSError,sqlite3.Error,ValueError,TypeError) as error:
-            QMessageBox.warning(self,'Could not mark recording good',str(error));return
+            in_window.warn(self,'Could not mark recording good',str(error));return
         self.good_saved=True;self.good_recording.blockSignals(True);self.good_recording.setChecked(True);self.good_recording.blockSignals(False)
         self.sync_crop_good_recording()
-    def open_spike_sorting(self):
+    def load_sort(self):
         from spike_sort_ui import SortDialog
-        self.update_sort_button()
-        if not self.sort_button.isEnabled():return
-        if self.sort_dialog:self.sort_dialog.raise_();return
+        if self.sort_dialog:
+            if (self.sort_dialog.channel.key,self.sort_dialog.span)==(self.active_spike_channel,self.span_editor.span):return
+            self.cancel_spike_sorting()
         channel=next(c for c in self.spike_channels() if c.key==self.active_spike_channel)
         view=self.view;span=self.span_editor.span;pieces=self.loaded_by_channel[channel.key]
         try:
@@ -1074,50 +1262,52 @@ class Viewer(QMainWindow):
             saved_revision=acceptance.sort_revision(view,channel) if saved is not None else None
             saved_review=acceptance.load(view,channel) if saved is not None else None
         except (OSError,sqlite3.Error,ValueError,TypeError) as error:
-            QMessageBox.warning(self,'Cannot sort spikes',str(error));return
-        dialog=SortDialog(channel,span,self);self.sort_dialog=dialog
+            return (f'Cannot sort spikes: {error}',)
+        dialog=SortDialog(channel,span,self);self.sort_dialog=dialog;dialog.use_heights(self.tab_heights['sort'],self.update_resets)
         def run(filtering=False):
             revision=self.revisions.get('sort',0)+1;threshold_sd=dialog.threshold.value()
             self.submit('sort',lambda:sort_channel(pieces,channel.fs,span,lambda:revision!=self.revisions.get('sort'),filtering=filtering,threshold_sd=threshold_sd),dialog.set_result)
         def apply(result,selected,review):
             if self.view is not view or self.span_editor.span!=span or not self.span_editor.locked:
-                dialog.failed('The recording or span changed. Close this preview and sort the current span.');return
+                dialog.failed('The recording or span changed. Sort again.');return
             try:
                 validate_review(review,int(np.count_nonzero(result.labels==selected)))
                 applied=SpikeSortStore(self.flags).save(view,channel,span,result,selected)
                 UnitAcceptanceStore(self.flags).save(view,channel,applied,review)
             except (OSError,sqlite3.Error,ValueError,TypeError) as error:
-                QMessageBox.warning(dialog,'Spike sorting not saved',str(error));return
+                in_window.warn(dialog,'Spike sorting not saved',str(error));return
             if review.decision=='needs_review':self.mark_sorted_good(view)
             else:self.restore_good()
             self.refresh_spike_sorts();self.refresh_sort_progress();self.apply_crop_view();dialog.accept()
-            if self.recording_filter_active():QTimer.singleShot(0,self.format_changed)
+            QTimer.singleShot(0,self.refresh_filtered_list)
         def save_review(review):
             if self.view is not view or self.span_editor.span!=span or saved is None:return
             try:UnitAcceptanceStore(self.flags).save(view,channel,saved,review,expected_revision=saved_revision)
             except (OSError,sqlite3.Error,ValueError,TypeError) as error:
-                QMessageBox.warning(dialog,'Unit review not saved',str(error));return
+                in_window.warn(dialog,'Unit review not saved',str(error));return
             dialog.set_review(review)
-            self.restore_good();self.refresh_sort_progress();dialog.accept()
-            if self.recording_filter_active():QTimer.singleShot(0,self.format_changed)
+            self.restore_good();self.refresh_sort_progress();self.show_hemisphere(view);dialog.accept()
+            QTimer.singleShot(0,self.refresh_filtered_list)
         def clear():
             if self.sort_dialog is not dialog or self.view is not view:return
             try:SpikeSortStore(self.flags).clear(view,channel)
             except (OSError,sqlite3.Error,ValueError,TypeError) as error:
-                QMessageBox.warning(dialog,'Spike sorting not cleared',str(error));return
+                in_window.warn(dialog,'Spike sorting not cleared',str(error));return
             self.refresh_spike_sorts();self.refresh_sort_progress();self.apply_crop_view();dialog.accept()
-        def finished(_):
+        def finished(result):
             self.revisions['sort']=self.revisions.get('sort',0)+1
             self.revisions['sort_cardiac']=self.revisions.get('sort_cardiac',0)+1
             if self.sort_dialog is dialog:self.sort_dialog=None
             dialog.deleteLater()
+            # A saved decision returns to the recording, now drawn with its sorted spikes.
+            if result==SortDialog.Accepted and self.current_tab()=='sort':self.show_tab('traces')
         dialog.rerun.connect(run);dialog.applyRequested.connect(apply);dialog.reviewRequested.connect(save_review)
         dialog.clearRequested.connect(clear);dialog.finished.connect(finished)
         if saved is None:dialog.set_unsorted(pieces)
         else:
             dialog.filtering.blockSignals(True);dialog.filtering.setChecked(bool(saved.parameters.get('filtering',False)));dialog.filtering.blockSignals(False)
             dialog.set_result(saved,saved=True);dialog.set_review(saved_review)
-        dialog.show()
+        self.pages['sort'].mount(dialog)
         cardiac_channels=[candidate for candidate in self.available_channels or view.channels
                           if any(label in candidate.name.lower() for label in ('ecg','ekg','pulse','cardiac'))]
         if cardiac_channels:
@@ -1128,16 +1318,21 @@ class Viewer(QMainWindow):
                 return reader.read_channel(resolved,span.start,span.end,wave_cache)
             def show_cardiac(pieces):
                 if self.sort_dialog is dialog and self.view is view:dialog.set_cardiac_trace(cardiac.name,pieces)
-            dialog.cardiac_status.setText(f'Loading cardiac reference {cardiac.name}…')
+            dialog.cardiac_status.setText(f'Loading {cardiac.name}…')
             self.submit('sort_cardiac',load_cardiac,show_cardiac)
+    def unfinished_review(self):
+        """True while a sort is unsaved or a sort or feature calculation is running."""
+        sort,features=self.sort_dialog,self.feature_dialog
+        return bool(sort and (sort.has_unsaved() or sort.running()) or features and features.result is None and not features.error)
     def cancel_spike_sorting(self):
         self.revisions['sort']=self.revisions.get('sort',0)+1
         if self.sort_dialog:self.sort_dialog.reject();self.sort_dialog=None
     def filter(self):
         query=self.search.text().casefold()
         def visit(item,ancestor=''):
-            text=ancestor+' '+item.text(0).casefold();children=[visit(item.child(i),text) for i in range(item.childCount())];show=query in text or any(children);item.setHidden(not show);return show
+            text=ancestor+' '+item.text(0).casefold()+' '+(item.data(0,Qt.UserRole+1) or '').casefold();children=[visit(item.child(i),text) for i in range(item.childCount())];show=query in text or any(children);item.setHidden(not show);return show
         for i in range(self.tree.topLevelItemCount()):visit(self.tree.topLevelItem(i))
+        self.update_header()
     def choose_folder(self):
         path=QFileDialog.getExistingDirectory(self,'Choose recordings folder',str(self.root))
         if path:self.root=library_paths.open_root(path);self.scan()
@@ -1147,12 +1342,12 @@ class Viewer(QMainWindow):
     def details(self):
         files='\n'.join(str(s.path) for s in self.view.sources) if self.view else ''
         units='\n'.join(f'{c.name}: {voltage_calibration(c).detail}' for c in self.selected_channels)
-        box=QMessageBox(self);box.setWindowTitle('Recording details');box.setText('Original MAP, MPX or PLX files. Calibrated voltage axes use µV. Uncalibrated axes require acquisition calibration. File gaps removed; within-file gaps retained. Depth uses the signed filename value in millimeters.');box.setDetailedText(files+'\n\n'+units+'\n\n'+'\n'.join(self.issues));box.exec()
+        in_window.ask(self,'Recording details','Calibrated axes are in µV. Gaps between files are removed; gaps within a file are kept. Depth is the signed value in the file name, in mm.',details=files+'\n\n'+units+'\n\n'+'\n'.join(self.issues))
     def closeEvent(self,event):
-        if not self.save_neuron_note():event.ignore();return
-        if self.crop_dialog:self.crop_dialog.close()
-        if self.clinical_dialog:self.clinical_dialog.close()
-        for window in list(self.recording_windows.values()):window.close()
+        if in_window.busy(self) or not self.save_neuron_note() or not self.leave_sort():event.ignore();return
+        for page in self.pages.values():
+            if page.dialog is not None and page.dialog is not self.sort_dialog:page.close_dialog()
+        self.close_enlarged()
         self.cancel_features()
         self.cancel_spike_sorting()
         self.trace_timer.stop();self.revisions['trace']=self.revisions.get('trace',0)+1
@@ -1162,6 +1357,7 @@ class Viewer(QMainWindow):
         super().closeEvent(event)
 
 def default_root():
+    if os.environ.get('VIZ_DELIVERY'):return Path(os.environ['VIZ_DELIVERY'])
     if getattr(sys,'frozen',False):
         parent=Path(sys.executable).resolve().parents[3]
         try:return Path((parent/'data-root.txt').read_text().strip())
@@ -1174,9 +1370,9 @@ def main():
     app=QApplication(sys.argv[:1]);theme.apply(app)
     application_ready=time.perf_counter()
     root=args.root or default_root()
-    if not args.root and os.environ.get('VIZ_TEST_SUPPORT'):
+    if not args.root and os.environ.get('VIZ_SUPPORT'):
         from recording_locator import find_library, save_library, valid_library
-        support=Path(os.environ['VIZ_TEST_SUPPORT'])
+        support=Path(os.environ['VIZ_SUPPORT'])
         root=find_library(default_root(),support)
         if root is None:
             while True:
@@ -1187,8 +1383,8 @@ def main():
                     break
                 QMessageBox.warning(None,'Choose recordings folder',
                                     'Choose the raw_UCSF folder containing patient folders.')
-        os.environ['VIZ_TEST_RECORDINGS']=str(root)
-        library_paths.TEST_RECORDINGS=Path(root)
+        os.environ['VIZ_RECORDINGS']=str(root)
+        library_paths.RECORDINGS=Path(root)
     w=Viewer(library_paths.open_root(root));w.show()
     window_ready=time.perf_counter()
     if args.startup_test:
@@ -1225,7 +1421,7 @@ def main():
                 from crop_data import CropStore
                 if smoke_crop_stage==0:
                     w.open_crop_data();dialog=w.crop_dialog
-                    if dialog is None:w.error='Crop Data did not open'
+                    if dialog is None:w.error='EMG spans did not open'
                     else:
                         for index in range(dialog.recordings.count()):
                             dialog.recordings.setCurrentRow(index)
@@ -1362,7 +1558,7 @@ def main():
                     w.spectrum_dialog.grab().save(str(args.smoke_test.with_name(args.smoke_test.stem+'-spectra.png')))
                     enlarged.grab().save(str(args.smoke_test.with_name(args.smoke_test.stem+'-enlarged.png')))
             if args.smoke_notes and smoke_notes_report is None and not w.error:
-                original=w.notes_edit.toPlainText();marker='Viz Test note save/reload verification'
+                original=w.notes_edit.toPlainText();marker='Viz note save/reload verification'
                 w.notes_edit.setPlainText(marker)
                 enabled=w.notes_save.isEnabled()
                 w.notes_save.click()
@@ -1393,12 +1589,12 @@ def main():
                         same_range=all(np.allclose(a,b,rtol=1e-6,atol=1e-6) for a,b in zip(source_range,enlarged_range))
                         same_scale=np.isclose(source_scale,enlarged.plot.getAxis('left').scale)
                         enlarged.plot.setXRange(source_range[0][0],(source_range[0][0]+source_range[0][1])/2,padding=0)
-                        enlarged.restore_button.click()
+                        enlarged.restore_view()
                         restored=all(np.allclose(a,b,rtol=1e-6,atol=1e-6) for a,b in zip(source_range,enlarged.plot.getViewBox().viewRange()))
                         enlarged.full_button.click()
                         full_range=enlarged.plot.getViewBox().viewRange()[0]
                         full_recording=np.allclose(full_range,[0,w.view.duration],rtol=1e-6,atol=1e-6)
-                        enlarged.restore_button.click()
+                        enlarged.restore_view()
                         enlarged.grab().save(str(args.smoke_test.with_name(args.smoke_test.stem+'-enlarged.png')))
                         electrode=next((c for c in w.spike_channels() if c.key!=channel.key),None)
                         electrode_unchanged=None
@@ -1406,10 +1602,10 @@ def main():
                             electrode_plot=w.traces[w.selected_channels.index(electrode)]
                             electrode_point=electrode_plot.mapFromScene(electrode_plot.getViewBox().sceneBoundingRect().center())
                             count=len(w.recording_windows)
-                            sort_enabled=w.sort_button.isEnabled()
+                            w.update_sort_button();sort_enabled=w.sort_ready
                             QTest.mouseDClick(electrode_plot.viewport(),Qt.LeftButton,pos=electrode_point)
                             app.processEvents()
-                            electrode_unchanged=(len(w.recording_windows)==count and w.active_spike_channel==electrode.key and w.sort_button.isEnabled()==sort_enabled)
+                            electrode_unchanged=(len(w.recording_windows)==count and w.active_spike_channel==electrode.key and w.sort_ready==sort_enabled)
                         smoke_enlarge_report={'channel':channel.name,'opened':True,'same_time_and_voltage_range':same_range,'same_voltage_axis_scale':bool(same_scale),'restore_view_works':restored,'full_recording_works':bool(full_recording),'electrode_double_click_keeps_sort_selection':electrode_unchanged}
                         if not all((same_range,same_scale,restored,full_recording)) or electrode_unchanged is False:w.error=f'Enlarged recording verification failed: {smoke_enlarge_report}'
             if args.smoke_sort and not smoke_sort_applied and not w.error:
@@ -1429,8 +1625,8 @@ def main():
                         else:return
             if (args.smoke_features or args.smoke_feature_plot) and not w.error:
                 if w.feature_dialog is None:
-                    if not w.feature_button.isEnabled():w.error='No saved neuron for smoke feature calculation'
-                    else:w.feature_button.click();return
+                    if not w.features_ready:w.error='No saved neuron for smoke feature calculation'
+                    else:w.open_features();return
                 if w.feature_dialog is not None:
                     if w.feature_dialog.error:w.error=w.feature_dialog.error
                     elif w.feature_dialog.result is None:return
@@ -1502,7 +1698,7 @@ def main():
                         if not smoke_notch_report['notch_reduces_60_hz_power'] or not smoke_notch_report['30_hz_largely_preserved']:
                             w.error=f'Notch verification failed: {smoke_notch_report}'
                 w.spectrum_dialog.grab().save(str(args.smoke_test.with_name(args.smoke_test.stem+'-spectra.png')))
-            timer.stop();report={'version':VERSION,'frozen':bool(getattr(sys,'frozen',False)),'direct_raw_reader':True,'patients':len(w.catalog),'views':len(w.views),'selected':w.view.label if w.view else None,'source_files':len(w.view.sources) if w.view else 0,'source_formats':sorted({s.path.suffix for s in w.view.sources}) if w.view else [],'duration_seconds':w.view.duration if w.view else 0,'plotted_pieces':len(w.loaded),'electrode_plots':len(w.selected_channels),'channel_names':[c.name for c in w.selected_channels],'x_ranges':[p.getViewBox().viewRange()[0] for p in w.traces],'depth_visible':bool(w.depth and w.depth.isVisible()),'error':w.error,'issues':w.issues}
+            timer.stop();report={'version':VERSION,'frozen':bool(getattr(sys,'frozen',False)),'direct_raw_reader':True,'patients':len(w.catalog),'views':len(w.views),'selected':w.view.label if w.view else None,'source_files':len(w.view.sources) if w.view else 0,'source_formats':sorted({s.path.suffix for s in w.view.sources}) if w.view else [],'duration_seconds':w.view.duration if w.view else 0,'plotted_pieces':len(w.loaded),'electrode_plots':len(w.selected_channels),'channel_names':[c.name for c in w.selected_channels],'x_ranges':[p.getViewBox().viewRange()[0] for p in w.traces],'depth_visible':bool(w.depth and not w.depth.isHidden()),'error':w.error,'issues':w.issues}
             span=w.span_editor.span
             report.update(plot_heights=[p.height() for p in w.traces],scroll_maximum=w.trace_area.verticalScrollBar().maximum(),
                           voltage_axes=[{'label':p.getAxis('left').labelText,'unit':p.getAxis('left').labelUnits,'scale':p.getAxis('left').scale} for p in w.traces],
@@ -1511,7 +1707,7 @@ def main():
                           channel_label_error=w.label_error,spectra_curves=len(w.spectrum_dialog.plot.listDataItems()) if w.spectrum_dialog else None)
             report.update(span_locked=w.span_editor.locked,span_regions=len(w.span_editor.regions),span={'start':span.start,'end':span.end} if span else None)
             report.update(sorting_total=w.sort_total.text(),sorted_recordings=len(w.sort_progress),patient_rows=[w.tree.topLevelItem(i).text(0) for i in range(w.tree.topLevelItemCount())],sorted_channels=len(w.spike_results),sorted_spikes=sum(len(r.spike_times) for r in w.spike_results.values()),all_detected_spikes=sum(len(r.times) for r in w.spike_results.values()),enlarged_recording=smoke_enlarge_report,neuron_notes=smoke_notes_report,notch=smoke_notch_report,spectra_interaction=smoke_spectra_report,shift_zoom=smoke_shift_report,crop_review=smoke_crop_report)
-            report['feature_button_enabled']=w.feature_button.isEnabled()
+            report['feature_button_enabled']=w.features_ready
             report['hemisphere']=hemispheres.export_fields(w.recording_hemisphere(w.view)) if w.view else None
             parent=next((w.tree.topLevelItem(i) for i in range(w.tree.topLevelItemCount()) if w.tree.topLevelItem(i).data(0,Qt.UserRole)==('patient',w.patient)),None)
             report['recording_rows']=[parent.child(j).text(0) for j in range(parent.childCount())] if parent else []

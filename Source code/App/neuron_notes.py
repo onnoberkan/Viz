@@ -1,4 +1,4 @@
-"""User notes for recordings, stored only in Viz Test's annotation database."""
+"""User notes for recordings, stored only in Viz's annotation database."""
 
 import sqlite3
 

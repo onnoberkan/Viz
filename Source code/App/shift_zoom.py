@@ -1,4 +1,4 @@
-"""Shift-wheel horizontal zoom shared by Viz Test plots."""
+"""Shift-wheel horizontal zoom shared by Viz plots."""
 
 import math
 
@@ -28,8 +28,8 @@ def shift_zoom_x(plot, event, related_plots=()):
     center.setX(max(x_range[0], min(x_range[1], center.x())))
 
     held = []
-    for companion in dict.fromkeys((plot, *related_plots)):
-        box = companion.getViewBox()
+    boxes = [companion.getViewBox() for companion in (plot, *related_plots)]
+    for box in dict.fromkeys((*boxes, *getattr(view, 'partners', tuple)())):
         held.append((box, box.viewRange()[1]))
         box.disableAutoRange(axis='y')
     view.scaleBy(x=factor, center=center)

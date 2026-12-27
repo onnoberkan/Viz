@@ -10,14 +10,14 @@ import unittest
 from unittest.mock import Mock, patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
-os.environ.setdefault('VIZ_TEST_SUPPORT', '/private/tmp/viz-filter-unused')
-os.environ.setdefault('VIZ_TEST_RECORDINGS', '/private/tmp/viz-filter-unused-raw')
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'Source'))
+os.environ.setdefault('VIZ_SUPPORT', '/private/tmp/viz-filter-unused')
+os.environ.setdefault('VIZ_RECORDINGS', '/private/tmp/viz-filter-unused-raw')
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'App'))
 
 from PySide6.QtWidgets import QApplication
 import library_paths
 from alpha_viewer import Viewer
-from crop_data import CropReview, clipped_intervals
+from crop_data import CropReview, CropStore, SPAN_TYPES, clipped_intervals, normalize_span_types
 from clinical_data import summary
 from crop_ui import EmgPanel
 from recording_flags import RecordingFlags
@@ -37,8 +37,8 @@ class RecordingFilterTests(unittest.TestCase):
         self.root = self.folder / 'raw_UCSF'
         self.root.mkdir()
         self.workspace = self.folder / 'support/Workspace/00 Viz'
-        for name, value in (('TEST_RECORDINGS', self.root), ('TEST_SUPPORT', self.folder / 'support'),
-                            ('TEST_WORKSPACE', self.workspace)):
+        for name, value in (('RECORDINGS', self.root), ('SUPPORT', self.folder / 'support'),
+                            ('WORKSPACE', self.workspace)):
             context = patch.object(library_paths, name, value)
             context.start()
             self.addCleanup(context.stop)
@@ -128,7 +128,7 @@ class RecordingFilterTests(unittest.TestCase):
         channel = SimpleNamespace(name='EMG 1', key=('EMG 1', 1, 1000., 1., 0))
         key = json.dumps(list(channel.key), ensure_ascii=False, separators=(',', ':'))
         with patch('crop_ui.channel_identity', return_value=key):
-            review.tremors[key] = start = [[0., 30., 'rest'], [30., 100., 'sustained']]
+            review.tremors[key] = start = [[0., 30., 'rest'], [30., 100., 'tremor']]
             panel = EmgPanel(dialog, channel)
             for locked in (True, False):
                 dialog.locked = locked
@@ -139,23 +139,23 @@ class RecordingFilterTests(unittest.TestCase):
             panel.drag(40., 50., False)
             self.assertEqual(review.tremors[key], start)
             panel.drag(60., 40., True)
-            self.assertEqual(review.tremors[key], [[0., 30., 'rest'], [30., 40., 'sustained'],
-                                                   [40., 60., 'voluntary'], [60., 100., 'sustained']])
+            self.assertEqual(review.tremors[key], [[0., 30., 'rest'], [30., 40., 'tremor'],
+                                                   [40., 60., 'voluntary'], [60., 100., 'tremor']])
             panel.refresh()
             panel.mark(55., 70., 'voluntary')
-            self.assertEqual(review.tremors[key][2:], [[40., 70., 'voluntary'], [70., 100., 'sustained']])
+            self.assertEqual(review.tremors[key][2:], [[40., 70., 'voluntary'], [70., 100., 'tremor']])
             panel.mark(80., 90., 'erase')
-            self.assertEqual(review.tremors[key][3:], [[70., 80., 'sustained'], [90., 100., 'sustained']])
+            self.assertEqual(review.tremors[key][3:], [[70., 80., 'tremor'], [90., 100., 'tremor']])
             panel.refresh()
             next(r for r in panel.regions if r.kind == 'rest').setRegion((0., 20.))
-            self.assertEqual(review.tremors[key][:2], [[0., 20., 'rest'], [20., 40., 'sustained']])
+            self.assertEqual(review.tremors[key][:2], [[0., 20., 'rest'], [20., 40., 'tremor']])
             panel.refresh()
             # A movement span of the chosen type moves when dragged, and its neighbors close up behind it.
             panel.drag(50., 45., True)
-            self.assertEqual(review.tremors[key][1:4], [[20., 35., 'sustained'], [35., 65., 'voluntary'], [65., 80., 'sustained']])
+            self.assertEqual(review.tremors[key][1:4], [[20., 35., 'tremor'], [35., 65., 'voluntary'], [65., 80., 'tremor']])
             panel.refresh()
             panel.drag(50., 25., True)
-            self.assertEqual(review.tremors[key][:3], [[0., 10., 'rest'], [10., 40., 'voluntary'], [40., 80., 'sustained']])
+            self.assertEqual(review.tremors[key][:3], [[0., 10., 'rest'], [10., 40., 'voluntary'], [40., 80., 'tremor']])
             self.assertEqual(len(dialog.history), 6)
             while dialog.history:
                 dialog.history[-1][0].restore(dialog.history.pop()[1])
@@ -183,6 +183,42 @@ class RecordingFilterTests(unittest.TestCase):
             self.assertEqual(review.tremors[key], [[1., 2.]])
         self.assertEqual(clipped_intervals([[0, 4, 'rest'], [4, 9, 'tremor'], [1, 5]], RecordingSpan(2., 6.)),
                          [[2., 4., 'rest'], [4., 6., 'tremor'], [2., 5.]])
+
+    def test_sustained_spans_become_voluntary_movement(self):
+        self.assertEqual(list(SPAN_TYPES), ['rest', 'tremor', 'voluntary'])
+        self.assertEqual(set(EmgPanel.COLORS), {'rest', 'tremor', 'voluntary', 'unclear', 'erase'})
+        self.assertNotIn('unclear', SPAN_TYPES)  # shown by Auto, never saved
+        saved = [[0, 30, 'rest'], [30, 40, 'sustained'], [40, 60, 'voluntary'], [60, 100, 'sustained']]
+        self.assertEqual(normalize_span_types(saved), [[0, 30, 'rest'], [30, 100, 'voluntary']])
+        self.assertEqual(saved[1], [30, 40, 'sustained'])
+        # Spans touch within 1 ms. Gaps, other types and untyped spans stay separate.
+        self.assertEqual(normalize_span_types([[0, 1, 'tremor'], [1.001, 2, 'tremor'], [2, 3, 'sustained'],
+                                               [3.5, 4, 'sustained'], [4, 5, 'rest'], [6, 7], [7, 8]]),
+                         [[0, 2, 'tremor'], [2, 3, 'voluntary'], [3.5, 4, 'voluntary'], [4, 5, 'rest'], [6, 7], [7, 8]])
+        self.assertEqual(normalize_span_types([]), [])
+        # The database read and the export both convert; saving refuses the retired type.
+        first, second = (json.dumps([name, number, 1000., 1., 0]) for number, name in ((1, 'EMG1'), (2, 'EMG2')))
+        marks = {first: saved, second: [[0, 100, 'sustained']]}
+        self.connection.execute("UPDATE crop_reviews SET tremors=?,crop_start=NULL,crop_end=NULL,crop_basis='whole_recording' "
+                                'WHERE recording_id=?', (json.dumps(marks), self.keys[1]))
+        self.connection.commit()
+        path = self.catalog['UCSF_001'][0]
+        view = SimpleNamespace(sources=[SimpleNamespace(path=path)], duration=100., label=path.name)
+        store = CropStore(self.flags)
+        review = store.load(view)
+        self.assertEqual(review.tremors, {first: [[0, 30, 'rest'], [30, 100, 'voluntary']], second: [[0, 100, 'voluntary']]})
+        document = store.export_document({'UCSF_001': [path]}, range_overrides={self.keys[1]})
+        entry = next(entry for entry in document['recordings'] if entry['recording_id'] == self.keys[1])
+        self.assertEqual([[(span['start'], span['end'], span['type']) for span in channel['spans']] for channel in entry['emg_spans']],
+                         [[(0, 30, 'rest'), (30, 100, 'voluntary')], [(0, 100, 'voluntary')]])
+        self.assertEqual([segment['intervals_seconds'] for segment in entry['emg_tremor_segments']], [[[30, 100]], [[0, 100]]])
+        self.assertNotIn('sustained', json.dumps(document))
+        store.save(view, 'UCSF_001', review)
+        self.assertNotIn('sustained', self.connection.execute('SELECT tremors FROM crop_reviews WHERE recording_id=?',
+                                                              (self.keys[1],)).fetchone()[0])
+        review.tremors[first] = saved
+        with self.assertRaisesRegex(ValueError, 'Unknown EMG span type'):
+            store.save(view, 'UCSF_001', review)
 
     def test_clinical_summary(self):
         record = dict(database_id='P1', diagnosis='PD', target=None, sex='F', age_at_surgery=60, disease_duration=None, scale='MDS-UPDRS',

@@ -6,7 +6,7 @@ import paper_methods as paper
 from spike_features import BANDS
 from spike_sorting import span_pieces
 
-COLORS = ('#4A6FA5', '#CE514A', '#548A67', '#9B70AF', '#C68A39', '#448C99')
+COLORS = ('#4A6FA5', '#C0392B', '#2E7D4F', '#8B6DAF', '#C47D2A', '#4A9B8E')
 
 
 def feature_plot_data(key, run, pieces, span, saved):
