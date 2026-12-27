@@ -14,7 +14,10 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QFil
 
 import alpha_reader as reader
 import emg_movement
+import emg_overlay
 from crop_data import CropStore, SPAN_TYPES, use_selected_cluster
+from emg_processing import validate_settings
+from emg_psd_ui import EmgSpectra
 from plot_view import FreeBox, Heights, PageScroll, draw_curve, fit_height, new_plot
 from shift_zoom import ShiftXWheelFilter
 import theme
@@ -39,12 +42,13 @@ class StatusLine(QLabel):
 
 
 class SpanBox(FreeBox):
-    """A plot area where, while editing, dragging marks or moves a span. Shift-drag then moves along the recording."""
+    """A plot area where dragging marks or moves a span while editing, and picks a stretch for Spectrum otherwise.
+    Shift-drag then moves along the recording."""
     dragged=Signal(float,float,bool)
-    editing=False;moving_view=False
+    editing=False;selecting=False;moving_view=False
     def mouseDragEvent(self, event, axis=None):
         if event.isStart():self.moving_view=bool(event.modifiers()&Qt.ShiftModifier)
-        if not self.editing or self.moving_view or axis is not None or event.button()!=Qt.LeftButton:return super().mouseDragEvent(event,axis)
+        if not(self.editing or self.selecting) or self.moving_view or axis is not None or event.button()!=Qt.LeftButton:return super().mouseDragEvent(event,axis)
         event.accept()
         self.dragged.emit(self.mapToView(event.buttonDownPos()).x(),self.mapToView(event.pos()).x(),event.isFinish())
 
@@ -105,29 +109,44 @@ class EmgPanel(TracePanel):
     # Filtered shows what emg_movement compares: the rectified trace, its level and the threshold. Auto shows the spans it finds.
     # Those are never saved, so the ones in regions stay as they are.
     FAINT='#C4C4C4';LEVEL='#111111';THRESHOLD='#D0342C';auto=False;cautious=False;filtered=False;raw=();found=None
+    # Overlay draws the stages of emg_processing over the raw trace. stages holds the settings, the traces and any warnings.
+    stages=None;power=None;spectrum=False
     def __init__(self, dialog, channel):
         self.box=SpanBox();super().__init__(dialog,channel,self.box)
-        self.key=channel_identity(channel);self.regions=[];self.marks=[];self.lines=[];self.preview=None;self.moving=None
+        self.key=channel_identity(channel);self.regions=[];self.marks=[];self.lines=[];self.overlays=[];self.preview=None;self.moving=None;self.picked=None
         self.box.dragged.connect(self.drag);self.plot.scene().sigMouseClicked.connect(self.pick)
         for interval in dialog.review.tremors.get(self.key,[]):self.make_region(*interval)
         self.apply_range();self.refresh()
 
     def set_pieces(self,pieces,error=None):
-        self.raw=pieces;self.found=None;self.show_trace(self.filtered);super().set_pieces(pieces,error);self.show_spans(self.auto,self.cautious)
+        self.raw=pieces;self.found=None;self.stages=None;self.show_trace(self.filtered);super().set_pieces(pieces,error);self.show_spans(self.auto,self.cautious)
+        if self.dialog.overlaying():self.show_trace(self.filtered)
 
     def show_trace(self,filtered):
         self.filtered=filtered;found=self.found if filtered else None
-        for line in self.lines:self.plot.removeItem(line)
-        self.lines=[]
+        for line in (*self.lines,*self.overlays):self.plot.removeItem(line)
+        self.lines=[];self.overlays=[]
+        if self.power:self.power.show(False)
         if found:
             self.draw([{**piece,'y':np.abs(piece['y'])} for piece in found.pieces],self.FAINT)
             self.lines=[draw_curve(self.plot,level['x'],level['y'],self.LEVEL,2) for level in found.levels]
             if found.threshold is not None:
                 self.lines.append(pg.InfiniteLine(found.threshold,angle=0,pen=pg.mkPen(self.THRESHOLD,width=2,style=Qt.DashLine)));self.plot.addItem(self.lines[-1],ignoreBounds=True)
             for line in self.lines:line.setZValue(10)
+        elif self.dialog.overlaying():self.draw_overlay()
         else:self.draw(self.raw)
         for span in (*self.regions,*self.marks):span.setZValue(self.depth())
         self.fit();self.refresh()
+
+    def draw_overlay(self):
+        choice=self.dialog.viewer.emg_overlay;show=choice['show'];wanted,_=emg_overlay.settings(choice)
+        self.draw([{**piece,'y':piece['y']-np.mean(piece['y'],dtype=float)} for piece in self.raw] if show['raw'] else [],emg_overlay.COLORS['raw'])
+        if not self.stages or not emg_overlay.covers(self.stages[0],wanted):return
+        _,pieces,warnings=self.stages;self.overlays=emg_overlay.draw_stages(self.plot,pieces,show)
+        if wanted[3] and pieces:
+            if self.power is None:self.power=emg_overlay.PowerTrace(self.plot)
+            self.power.draw(pieces)
+        self.load_status.setText(' '.join(warnings));self.load_status.setVisible(bool(warnings))
 
     def depth(self):
         """The filtered trace fills the plot from the bottom, so there the span colors go over it."""
@@ -160,8 +179,8 @@ class EmgPanel(TracePanel):
 
     def refresh(self):
         """Match the edges and the title to the saved spans, the lock and the selection."""
-        editing=self.box.editing=not self.dialog.locked
-        self.plot.viewport().setCursor(Qt.CrossCursor if editing else Qt.ArrowCursor)
+        editing=self.box.editing=not self.dialog.locked;self.box.selecting=self.spectrum and not editing
+        plain=Qt.CrossCursor if editing or self.box.selecting else Qt.ArrowCursor;self.plot.viewport().setCursor(plain)
         if self.auto:
             seconds={}
             for start,end,kind in self.auto_spans():seconds[kind]=seconds.get(kind,0)+end-start
@@ -170,13 +189,13 @@ class EmgPanel(TracePanel):
         for region in self.regions:
             start,end=region.saved=region.getRegion();seconds[region.kind]=seconds.get(region.kind,0)+end-start
             selected=region is self.dialog.selected
-            region.setCursor(Qt.OpenHandCursor if self.can_move(region) else Qt.CrossCursor if editing else Qt.ArrowCursor)
+            region.setCursor(Qt.OpenHandCursor if self.can_move(region) else plain)
             if selected:chosen=f'Selected: {SHORT.get(region.kind,"No type")}, {start:.3f}–{end:.3f} s'
             # Edges show and move only while editing. Those at the ends of the trace stay put, so a drag can start there.
             for line in region.lines:
                 line.setPen(pg.mkPen(None) if not editing else pg.mkPen(theme.TEXT,width=3) if selected else pg.mkPen('#8A8A8A',width=1))
                 line.setMovable(editing and first+1e-3<line.value()<last-1e-3)
-                line.setCursor(Qt.SizeHorCursor if line.movable else Qt.CrossCursor if editing else Qt.ArrowCursor)
+                line.setCursor(Qt.SizeHorCursor if line.movable else plain)
         self.describe(chosen or self.totals(seconds) or 'not marked')
 
     def totals(self,seconds):return ' · '.join(f'{SHORT.get(kind,"No type")} {seconds[kind]:.0f} s' for kind in (*SPAN_TYPES,'unclear',None) if kind in seconds)
@@ -270,7 +289,21 @@ class EmgPanel(TracePanel):
         edge=min((e for e in edges if low<=e<=high and all(abs(e-old)>1e-6 for old in skip)),key=lambda e:abs(e-x),default=x)
         return edge if abs(edge-x)<=self.reach(6) else x
 
+    def pick_stretch(self,a,b,done):
+        """Add the stretch between two times to Spectrum. No span changes."""
+        low,high=self.shown()
+        if not self.raw or high<=low:return
+        start,end=sorted(min(max(x,low),high) for x in (a,b))
+        if self.picked is None:
+            self.picked=pg.LinearRegionItem((start,end),movable=False,brush=(74,111,165,45),pen=pg.mkPen(theme.ACCENT,width=1));self.picked.setZValue(20)
+            self.plot.addItem(self.picked,ignoreBounds=True)
+        self.picked.setRegion((start,end))
+        if not done:return
+        self.plot.removeItem(self.picked);self.picked=None
+        if end-start>self.reach(4):self.dialog.add_spectrum(self.channel,start,end)
+
     def drag(self,a,b,done):
+        if self.box.selecting:self.pick_stretch(a,b,done);return
         if self.preview is None:
             low,high=self.shown()
             if high<=low:return  # Only empty space is in view.
@@ -329,7 +362,7 @@ class CropDialog(QDialog):
         super().__init__(viewer)
         self.viewer=viewer;self.flags=viewer.flags;self.store=CropStore(self.flags)
         self.patient=viewer.patient;self.views=list(views)
-        self.view=None;self.review=None;self.channels=[];self.sorted={};self.roles={};self.emg_panels={};self.emg_revision=0;self.locked=True;self.matching=False
+        self.view=None;self.review=None;self.channels=[];self.sorted={};self.roles={};self.emg_panels={};self.emg_revision=0;self.overlay_revision=0;self.filtering=None;self.locked=True;self.matching=False
         self.kind='voluntary';self.selected=None;self.history=[]
         self.good_saved=False;self.good_filter_changed=False
         self.setWindowTitle(f'EMG spans · {self.patient}')
@@ -350,17 +383,20 @@ class CropDialog(QDialog):
         self.lead_emg=QLabel();self.lead_emg.setStyleSheet('font-size:12px');crop_row.addWidget(self.lead_emg);crop_row.addSpacing(6)
         # Two choices that do not depend on each other: which trace, and whose spans.
         self.modes={}
-        for name,choices in (('filtered',(('Raw','The recorded EMG.'),('Filtered','20–450 Hz without mains hum. Movement is where the level is over the threshold.'))),
+        for name,choices in (('filtered',(('Raw','The recorded EMG.'),('Filtered','20–450 Hz without mains hum. Movement is where the level is over the threshold.'),('Overlay','Bandpass, envelope, RMS and power over the raw EMG, with your own settings.'))),
                              ('auto',(('Manual','The spans you marked.'),('Auto','Spans found in the filtered EMG. Your own are kept.')))):
             pair=QHBoxLayout();pair.setSpacing(0);group=QButtonGroup(self);self.modes[name]=[]
-            for place,(label,tip) in zip(('first','last'),choices):
+            for index,(label,tip) in enumerate(choices):
+                place='first' if index==0 else 'last' if index==len(choices)-1 else 'middle'
                 button=QPushButton(label);button.setObjectName('segment');button.setProperty('place',place);button.setCheckable(True);button.setFocusPolicy(Qt.NoFocus);button.setAutoDefault(False)
                 button.setMinimumWidth(66);button.setToolTip(tip);group.addButton(button);pair.addWidget(button);self.modes[name].append(button)
-                button.clicked.connect(lambda _=False,name=name,on=place=='last':self.choose_mode(name,on))
+                button.clicked.connect(lambda _=False,name=name,index=index:self.choose_mode(name,index))
             crop_row.addSpacing(6);crop_row.addLayout(pair)
         self.cautious=QCheckBox('Cautious');self.cautious.setFocusPolicy(Qt.NoFocus);self.cautious.setChecked(self.careful());crop_row.addWidget(self.cautious)
         self.cautious.setToolTip(f'Weak movement becomes Unclear: less than {emg_movement.CLEAR_DB:.0f} dB (2.5 times) over the rest of its channel.')
         self.cautious.toggled.connect(self.choose_cautious)
+        self.spectrum_button=QPushButton('Spectrum');self.spectrum_button.setObjectName('segment');self.spectrum_button.setProperty('place','only');self.spectrum_button.setCheckable(True);self.spectrum_button.setFocusPolicy(Qt.NoFocus);self.spectrum_button.setAutoDefault(False)
+        self.spectrum_button.setToolTip('Compare the spectra of stretches of EMG, also across recordings.');self.spectrum_button.clicked.connect(self.choose_spectrum);crop_row.addSpacing(6);crop_row.addWidget(self.spectrum_button)
         crop_row.addSpacing(6);crop_row.addWidget(self.lock_button);rl.addLayout(crop_row)
         self.neuron=NeuronPanel(self);self.spike_channel=QComboBox();self.neuron.row.addWidget(self.spike_channel);rl.addWidget(self.neuron)
         # Every recording uses its span, so the range controls stay off screen. The self-test and the export's other ranges still use them.
@@ -384,13 +420,16 @@ class CropDialog(QDialog):
         emg_row.addStretch(1);emg_row=QHBoxLayout();emg_row.addWidget(self.emg_key,1);rl.addLayout(emg_row)
         self.line_key=QLabel(f'<span style="color:{EmgPanel.LEVEL}"><b>—</b></span> Level &nbsp;&nbsp; <span style="color:{EmgPanel.THRESHOLD}"><b>- -</b></span> Threshold');self.line_key.setStyleSheet('font-size:12px');emg_row.addWidget(self.line_key)
         self.line_key.setToolTip('No threshold line: the level is too steady to split into rest and movement.')
+        self.overlay_bar=emg_overlay.OverlayBar(viewer.emg_overlay);rl.addWidget(self.overlay_bar)
+        self.overlay_bar.shown.connect(self.show_overlay);self.overlay_bar.changed.connect(self.show_overlay)
         self.emg_tools=QWidget();emg_row=QHBoxLayout(self.emg_tools);emg_row.setContentsMargins(0,0,0,0);rl.addWidget(self.emg_tools)
         self.emg_hint=QLabel();self.emg_hint.setObjectName('muted');self.emg_hint.setWordWrap(True);emg_row.addWidget(self.emg_hint,1)
         self.remove_button=QPushButton('Remove span');self.undo_button=QPushButton('Undo')
         for button,action,keys in ((self.remove_button,self.remove_span,(Qt.Key_Backspace,Qt.Key_Delete)),(self.undo_button,self.undo,(QKeySequence.Undo,))):
             button.setAutoDefault(False);button.clicked.connect(action);emg_row.addWidget(button)
             for key in keys:QShortcut(QKeySequence(key),self,activated=action)
-        self.emg_scroll=QScrollArea();self.emg_scroll.setWidgetResizable(True);self.emg_scroll.setFrameShape(QFrame.NoFrame);rl.addWidget(self.emg_scroll,1);self.page_scroll=PageScroll(self.emg_scroll)
+        self.emg_scroll=QScrollArea();self.emg_scroll.setWidgetResizable(True);self.emg_scroll.setFrameShape(QFrame.NoFrame);self.page_scroll=PageScroll(self.emg_scroll)
+        self.emg_split=QSplitter(Qt.Vertical);self.emg_split.setChildrenCollapsible(False);self.emg_split.addWidget(self.emg_scroll);rl.addWidget(self.emg_split,1)
         self.heights=Heights(viewer.tab_heights['spans'],self.heights_changed)
         # Keep the neuron as wide as the EMG traces when their scroll bar appears.
         bar=self.emg_scroll.verticalScrollBar()
@@ -600,8 +639,8 @@ class CropDialog(QDialog):
         self.page_scroll.watch(self.neuron.plot)
         for panel in self.emg_panels.values():self.page_scroll.watch(panel.plot);self.heights.add(panel.channel.name,panel.plot)
         self.heights.add('neuron',self.neuron.plot);self.heights.apply()
-        for widget in (self.emg_key,*self.modes['filtered'],*self.modes['auto']):widget.setVisible(bool(self.emg_panels))
-        self.show_modes()
+        for widget in (self.emg_key,self.spectrum_button,*self.modes['filtered'],*self.modes['auto']):widget.setVisible(bool(self.emg_panels))
+        self.show_modes();self.show_spectra()
         self.load_emg()
 
     def boxes(self):return [panel.plot.getViewBox() for panel in (self.neuron,*self.emg_panels.values())]
@@ -614,10 +653,69 @@ class CropDialog(QDialog):
 
     def reset_view(self):
         for panel in (self.neuron,*self.emg_panels.values()):panel.apply_range()
+        if self.viewer.emg_modes['spectrum'] and self.viewer.emg_spectra:self.viewer.emg_spectra.fit()
 
-    def choose_mode(self,name,on):
-        if self.viewer.emg_modes[name]==on:return
-        self.viewer.emg_modes[name]=on;self.show_modes(name)
+    def choose_mode(self,name,index):
+        chosen={'auto':index==1} if name=='auto' else {'filtered':index==1,'overlay':index==2}
+        if all(self.viewer.emg_modes[key]==on for key,on in chosen.items()):return
+        self.viewer.emg_modes.update(chosen);self.show_modes(name)
+
+    def overlaying(self):return self.viewer.emg_modes['overlay']
+
+    def show_overlay(self):
+        """Draw the chosen stages. Calculate first what is missing for the settings."""
+        if not self.overlaying():return
+        wanted,problem=emg_overlay.settings(self.viewer.emg_overlay);self.message.setText(problem)
+        # The neuron leaves the same room on the right, so that times line up.
+        axis=self.neuron.plot.getAxis('right');axis.setStyle(showValues=False);axis.setPen(pg.mkPen(None));axis.setTickPen(pg.mkPen(None));axis.setWidth(emg_overlay.AXIS_WIDTH)
+        self.neuron.plot.showAxis('right',bool(wanted and wanted[3] and self.emg_panels))
+        for panel in self.emg_panels.values():panel.show_trace(False)
+        if not wanted:self.overlay_revision+=1;self.filtering=None;return
+        panels=[panel for panel in self.emg_panels.values() if panel.raw and not emg_overlay.covers(panel.stages and panel.stages[0],wanted)]
+        if not panels or (self.filtering and self.filtering[0]==self.emg_revision and emg_overlay.covers(self.filtering[1],wanted)):return
+        self.overlay_revision+=1;revision=(self.emg_revision,self.overlay_revision);self.filtering=(self.emg_revision,wanted);view=self.view
+        jobs=[(panel.channel,*panel.extent) for panel in panels];caches=(self.viewer.source_cache,self.viewer.wave_cache)
+        for panel in panels:panel.load_status.setText('Filtering…');panel.load_status.show()
+        def cancelled():return revision!=(self.emg_revision,self.overlay_revision)
+        def work():
+            try:return [emg_overlay.calculate(channel,start,end,view.duration,wanted,*caches,cancelled) for channel,start,end in jobs]
+            except InterruptedError:return None
+        def ready(result):
+            if result is None or cancelled():return
+            self.filtering=None
+            for panel,(pieces,warnings) in zip(panels,result):
+                panel.stages=(wanted,pieces,warnings);panel.load_status.hide()
+                if self.overlaying():panel.show_trace(False)
+        self.viewer.submit('emg_overlay',work,ready)
+
+    def choose_spectrum(self,on):
+        self.viewer.emg_modes['spectrum']=on
+        if not on and self.viewer.emg_spectra:self.viewer.emg_spectra.clear_entries()
+        self.show_spectra()
+
+    def show_spectra(self):
+        on=self.viewer.emg_modes['spectrum'] and bool(self.emg_panels);self.spectrum_button.setChecked(on);panel=self.viewer.emg_spectra
+        if on and panel is None:panel=self.viewer.emg_spectra=EmgSpectra(self.viewer)
+        if on and self.emg_split.indexOf(panel)<0:
+            self.emg_split.addWidget(panel);self.emg_split.setSizes([330,250]);self.emg_split.setStretchFactor(0,1);self.emg_split.setStretchFactor(1,0)
+            panel.closed.connect(self.close_spectra)
+        if panel:panel.setVisible(on)
+        self.neuron.setVisible(not on)  # Makes room. The spectra do not depend on the neuron.
+        for trace in self.emg_panels.values():trace.spectrum=on;trace.refresh()
+
+    def close_spectra(self):self.choose_spectrum(False)
+
+    def release_spectra(self):
+        """The stretches stay for the next patient, so the panel goes back to the main window before this page is deleted."""
+        panel=self.viewer.emg_spectra
+        if panel is not None and self.emg_split.indexOf(panel)>=0:panel.closed.disconnect(self.close_spectra);panel.hide();panel.setParent(self.viewer)
+
+    def add_spectrum(self,channel,start,end):
+        choice=self.viewer.emg_overlay;settings=(*choice['band'],choice['rms'])
+        try:validate_settings(*settings)
+        except ValueError as error:self.message.setText(str(error));return
+        self.viewer.emg_spectra.add_segment(patient=self.patient,recording=Path(self.view.label).stem,channel=channel,start=start,end=end,duration=self.view.duration,
+            settings=settings,source_cache=self.viewer.source_cache,wave_cache=self.viewer.wave_cache)
 
     def careful(self):return self.viewer.emg_modes.get('cautious',False)
 
@@ -626,14 +724,16 @@ class CropDialog(QDialog):
     def show_modes(self,changed=None):
         """Raw or filtered traces, and saved or found spans. Only the saved ones can be edited."""
         filtered,auto=self.viewer.emg_modes['filtered'],self.viewer.emg_modes['auto']
-        for name,buttons in self.modes.items():buttons[self.viewer.emg_modes[name]].setChecked(True)
+        self.modes['auto'][auto].setChecked(True);self.modes['filtered'][2 if self.overlaying() else 1 if filtered else 0].setChecked(True)
         if changed!='filtered':
             self.set_locked(True);self.lock_button.setVisible(not(auto and self.emg_panels))
             self.cautious.setVisible(auto and bool(self.emg_panels));self.kinds['unclear'].setVisible(auto and self.careful())
             for panel in self.emg_panels.values():panel.show_spans(auto,self.careful())
         if changed!='auto':
             self.line_key.setVisible(filtered and bool(self.emg_panels))
-            for panel in self.emg_panels.values():panel.show_trace(filtered)
+            self.overlay_bar.setVisible(self.overlaying() and bool(self.emg_panels));self.neuron.plot.showAxis('right',False)
+            for panel in self.emg_panels.values():panel.load_status.hide();panel.show_trace(filtered)
+            self.show_overlay()
         self.show_lead();self.detect_movement()
 
     def detect_movement(self):
@@ -736,7 +836,7 @@ class CropDialog(QDialog):
         def loaded(result):
             if revision!=self.emg_revision or self.view is not view:return
             for panel,(pieces,error) in zip(panels,result):panel.set_pieces(pieces,error)
-            self.detect_movement()
+            self.detect_movement();self.show_overlay()
         self.viewer.submit('crop_emg',load,loaded)
 
     def export_json(self):

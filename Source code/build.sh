@@ -44,8 +44,8 @@ export PYINSTALLER_CONFIG_DIR="$build_dir/pyinstaller-config"
 
 real_app="$build_dir/dist/Viz.app"
 version() {
-  /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 3.15.0' "$1"
-  /usr/libexec/PlistBuddy -c 'Add :CFBundleVersion string 99' "$1"
+  /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 3.16.0' "$1"
+  /usr/libexec/PlistBuddy -c 'Add :CFBundleVersion string 100' "$1"
   /usr/libexec/PlistBuddy -c 'Add :LSMinimumSystemVersion string 14.4' "$1"  # what Qt needs
 }
 version "$real_app/Contents/Info.plist"
@@ -58,7 +58,7 @@ mkdir -p "$starter/Contents/MacOS" "$starter/Contents/Resources"
 cp "$real_app/Contents/Info.plist" "$starter/Contents/"
 cp "$real_app/Contents/Resources/icon-windowed.icns" "$starter/Contents/Resources/"
 ditto -c -k --norsrc --noextattr --keepParent "$real_app" "$starter/Contents/Resources/app.zip"
-build_id="3.15.0-$(shasum -a 256 "$starter/Contents/Resources/app.zip" | cut -c1-12)"
+build_id="3.16.0-$(shasum -a 256 "$starter/Contents/Resources/app.zip" | cut -c1-12)"
 clang -O2 -Wall -arch arm64 -mmacosx-version-min=11.0 -framework CoreFoundation \
   -DVIZ_BUILD="\"$build_id\"" -o "$starter/Contents/MacOS/Viz" "$project_dir/App/starter.c"
 codesign --force --sign - "$starter"

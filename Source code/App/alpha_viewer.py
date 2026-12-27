@@ -7,8 +7,8 @@ import sqlite3
 import sys
 import time
 APP_STARTED = time.perf_counter()
-VERSION = '3.15.0'
-BUILD = '99'
+VERSION = '3.16.0'
+BUILD = '100'
 import numpy as np
 from PySide6.QtCore import Qt, QObject, Signal, QRunnable, QThreadPool, QTimer, QEvent
 from PySide6.QtGui import QColor, QIcon, QPixmap, QPainter, QKeySequence
@@ -22,7 +22,9 @@ import theme
 import patient_targets
 import hemispheres
 import in_window
+import emg_overlay
 import library_paths
+from gui_lifetime import install_gui_garbage_collection
 from recording_flags import RecordingFlags
 from crop_data import CropStore
 from channel_roles import ChannelRoleStore, is_plx, role_for
@@ -112,14 +114,14 @@ class ChannelMenu(QMenu):
 
 class Viewer(QMainWindow):
     def __init__(self,root):
-        super().__init__();self.root=Path(root);self.pool=QThreadPool(self);self.pool.setMaxThreadCount(2)
+        super().__init__();install_gui_garbage_collection();self.root=Path(root);self.pool=QThreadPool(self);self.pool.setMaxThreadCount(2)
         self.quality_pool=QThreadPool(self);self.quality_pool.setMaxThreadCount(1)
         self.revisions={};self.callbacks={};self.catalog={};self.views=[];self.view=None;self.patient=None;self.loaded=[];self.ready=False;self.error='';self.issues=[]
         self.source_cache=None;self.wave_cache=None;self.trace_cache=OrderedDict();self.spare_plots=[];self.catalog_loaded=False
         self.flags=None;self.good_saved=False;self.rating_unlocked=False;self.filtered_records={};self.filtered_files={};self.targets={};self.hemispheres={};self.hemisphere_files={}
         self.catalog_sources={}
         self.progress_revision=None
-        self.available_channels=[];self.selected_channels=[];self.loaded_by_channel={};self.plot_keys=[];self.plot_heights={};self.tab_heights={'sort':{},'spans':{}};self.emg_modes={'filtered':False,'auto':False};self.page_scroll=None;self.channel_roles={}
+        self.available_channels=[];self.selected_channels=[];self.loaded_by_channel={};self.plot_keys=[];self.plot_heights={};self.tab_heights={'sort':{},'spans':{}};self.emg_modes={'filtered':False,'auto':False,'overlay':False,'spectrum':False};self.emg_overlay=emg_overlay.defaults();self.emg_spectra=None;self.page_scroll=None;self.channel_roles={}
         self.active_spike_channel=None;self.sort_dialog=None;self.recording_windows={};self.spike_results={};self.spike_store_error='';self.sort_progress={}
         self.feature_dialog=None;self.saved_note=''
         self.sorted_color=QColor(theme.SUCCESS)
@@ -436,6 +438,9 @@ class Viewer(QMainWindow):
             return
         if key=='emg_movement' and error:
             if self.crop_dialog:self.crop_dialog.message.setText(f'Could not check EMG for movement: {error}')
+            return
+        if key=='emg_overlay' and error:
+            if self.crop_dialog:self.crop_dialog.filtering=None;self.crop_dialog.message.setText(f'Could not filter EMG: {error}')
             return
         if key=='labels' and error:
             self.labels_pending=False;self.label_error=error;self.update_channel_menu();return
@@ -885,7 +890,7 @@ class Viewer(QMainWindow):
         except (OSError,sqlite3.Error,ValueError,TypeError) as error:return (f'Cannot open the EMG spans: {error}',)
         dialog=CropDialog(self,views);self.crop_dialog=dialog
         def finished(_):
-            dialog.emg_revision+=1
+            dialog.emg_revision+=1;dialog.release_spectra()
             self.revisions['crop_emg']=self.revisions.get('crop_emg',0)+1
             if self.crop_dialog is dialog:self.crop_dialog=None
             dialog.deleteLater()
@@ -1348,6 +1353,7 @@ class Viewer(QMainWindow):
         for page in self.pages.values():
             if page.dialog is not None and page.dialog is not self.sort_dialog:page.close_dialog()
         self.close_enlarged()
+        if self.emg_spectra:self.emg_spectra.shutdown()
         self.cancel_features()
         self.cancel_spike_sorting()
         self.trace_timer.stop();self.revisions['trace']=self.revisions.get('trace',0)+1
@@ -1367,7 +1373,7 @@ def default_root():
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--root',type=Path);parser.add_argument('--smoke-test',type=Path);parser.add_argument('--smoke-patient');parser.add_argument('--smoke-channel',action='append',default=[]);parser.add_argument('--smoke-enlarge',action='store_true',help='Verify double-click inspection of a non-electrode trace');parser.add_argument('--smoke-enlarge-channel',help='Channel name fragment for double-click verification');parser.add_argument('--smoke-notes',action='store_true',help='Verify note save and reload in the configured support database');parser.add_argument('--smoke-crop',action='store_true',help='Verify crop review and JSON export in an isolated support folder');parser.add_argument('--smoke-sort',action='store_true',help='Apply one default sort to a smoke-test library');parser.add_argument('--smoke-features',action='store_true',help='Calculate features of the saved neuron in a smoke-test library');parser.add_argument('--smoke-feature-plot',choices=[m[0] for m in METRICS]);parser.add_argument('--smoke-spectra',action='store_true',help='Open Spectra and save its image');parser.add_argument('--smoke-notch',action='store_true',help='Verify the 60 Hz notch changes a sample spectrum');parser.add_argument('--smoke-spectra-interaction',action='store_true',help='Verify zoom preservation, curve click selection and channel summary');parser.add_argument('--smoke-shift-zoom',action='store_true',help='Verify Shift-wheel changes only x on all three plot types');parser.add_argument('--startup-test',type=Path);parser.add_argument('--launch-start-seconds',type=float);args=parser.parse_args()
     imports_ready=time.perf_counter()
-    app=QApplication(sys.argv[:1]);theme.apply(app)
+    app=QApplication(sys.argv[:1]);install_gui_garbage_collection();theme.apply(app)
     application_ready=time.perf_counter()
     root=args.root or default_root()
     if not args.root and os.environ.get('VIZ_SUPPORT'):

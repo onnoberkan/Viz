@@ -93,6 +93,7 @@ def apply(app):
         QPushButton#segment:hover {{ color: {TEXT}; }}
         QPushButton#segment[place="first"] {{ border-top-left-radius: 5px; border-bottom-left-radius: 5px; }}
         QPushButton#segment[place="last"] {{ border-top-right-radius: 5px; border-bottom-right-radius: 5px; }}
+        QPushButton#segment[place="only"] {{ border-radius: 5px; padding: 5px 10px; }}
         QPushButton#segment:checked {{ background: {ACCENT}; color: white; font-weight: 600; }}
 
         QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{ background: {BACKGROUND}; border: 1px solid {BORDER_STRONG};
