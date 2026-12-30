@@ -113,10 +113,11 @@ class ReviewSharingTests(unittest.TestCase):
             context.start()
             self.addCleanup(context.stop)
 
-    def export(self, version='3.6.0', build='83'):
+    def export(self, version='3.6.0', build='83', version_metadata=None):
         with patch('crop_data.CropStore.export_document', return_value=json.loads(packed(self.summary))):
             return export_review(self.directory / 'good_channels.json', self.database, self.root,
-                                 {'UCSF_160': [self.path]}, version=version, build=build, data_dir=self.data)
+                                 {'UCSF_160': [self.path]}, version=version, build=build, data_dir=self.data,
+                                 version_metadata=version_metadata)
 
     def view(self, root):
         path = root / self.relative
@@ -339,6 +340,93 @@ class ReviewSharingTests(unittest.TestCase):
         self.assertNotEqual(newer['path'],str(old_path))
         self.assertEqual(file_hash(old_path),old_hash)
         self.assert_unchanged()
+
+    def test_version_history_tracks_annotations_and_spike_changes_across_collaborators(self):
+        from review_versions import add_version, compare_versions, list_versions, new_version, read_snapshot
+        from review_versions_ui import HistoryDialog, changed_events, settings, workspace_parent
+        from PySide6.QtWidgets import QApplication
+        import numpy as np
+
+        first = new_version('Reviewer One', None)
+        older = Path(self.export(version_metadata=first)['path'])
+        destination = self.directory / 'Good Channels Versions'
+        copied = add_version(older, destination, progress=lambda _: None, cancelled=lambda: False)
+        self.assertEqual(copied.read_bytes(), older.read_bytes())
+        self.assertEqual(add_version(older, destination, progress=lambda _: None, cancelled=lambda: False), copied)
+        self.assert_unchanged()
+        moved = import_review(older, self.other, self.support)
+        restored_database = Path(moved['workspace']) / 'Data/recording_flags.db'
+        self.assertEqual(workspace_parent(restored_database, self.other), first['id'])
+        second = new_version('Reviewer Two', first['id'])
+        payload = io.BytesIO()
+        np.savez_compressed(payload, labels=np.array([0, 1, 0], dtype=np.int32),
+                            run_indices=np.zeros(3, dtype=np.int32), sample_indices=np.array([40000, 60000, 80000]))
+        with sqlite3.connect(self.database) as db:
+            db.execute('UPDATE spike_sorts SET events=?, selected_spike_count=2', (payload.getvalue(),))
+            db.execute('UPDATE neuron_notes SET note=?', ('New notes from Reviewer Two',))
+            db.execute('UPDATE crop_reviews SET tremors=?',
+                       (packed({packed(['EMG', 8, 1000, 1, 1]): [[0, 2], [8, 11.5, 'voluntary']]}),))
+            db.execute("UPDATE recording_flags SET updated_at='only timestamp changed'")
+        newer = Path(self.export(version_metadata=second)['path'])
+        new_copy = add_version(newer, destination, progress=lambda _: None, cancelled=lambda: False)
+        self.assertEqual([v.author for v in list_versions(destination)], ['Reviewer Two', 'Reviewer One'])
+        earlier, later = read_snapshot(copied), read_snapshot(new_copy)
+        changes = compare_versions(earlier, later)
+        self.assertEqual({change.category for change in changes}, {'EMG spans', 'Neuron notes', 'Spike sort'})
+        emg = next(change for change in changes if change.category == 'EMG spans')
+        self.assertIn('8–12 s', emg.before.value[-1])
+        self.assertIn('8–11.5 s', emg.after.value[-1])
+        sort = next(change for change in changes if change.category == 'Spike sort')
+        left, right = changed_events(sort)
+        self.assertIn('run 1, sample 60000   cluster 1', left)
+        self.assertIn('run 1, sample 60000   cluster 2', right)
+        self.assertEqual(compare_versions(earlier, read_snapshot(older)), [])
+
+        app = QApplication.instance() or QApplication([])
+        preferences = settings()
+        preferences.setValue('folder', str(destination))
+        preferences.sync()
+        dialog = HistoryDialog(None, selected=new_copy)
+        self.assertEqual(dialog.before.currentData(), first['id'])
+        self.assertEqual(dialog.after.currentData(), second['id'])
+        # Exercise the real Compare button and the matched Before/After panels.
+        dialog.compare_button.click()
+        self.assertEqual(len(dialog.changes), 3)
+        dialog.search.setText('Neuron notes')
+        self.assertIn(self.comment, dialog.panes[0].toPlainText())
+        self.assertIn('New notes from Reviewer Two', dialog.panes[1].toPlainText())
+        self.assertTrue(dialog.panes[1].extraSelections())
+        self.assertFalse((self.support / 'active-review.txt').exists())
+        dialog.close()
+
+    def test_export_button_saves_versions_to_configured_folder_with_linked_parent(self):
+        from PySide6.QtWidgets import QApplication, QWidget
+        from sharing_ui import export_markings
+        from review_versions import list_versions
+        from review_versions_ui import settings
+
+        app = QApplication.instance() or QApplication([])
+        prefs = settings()
+        folder = self.directory / 'Shared versions'
+        prefs.setValue('folder', str(folder))
+        prefs.setValue('author', 'Reviewer One')
+        prefs.sync()
+        parent = QWidget()
+        flags = RecordingFlags(self.root)
+        flags.path = self.database
+        self.addCleanup(flags.close)
+        viewer = SimpleNamespace(flags=flags, catalog_loaded=True, sort_dialog=None, feature_dialog=None,
+                                 save_neuron_note=lambda: True, root=self.root, catalog={'UCSF_160': [self.path]})
+        with patch('sharing_ui.QMessageBox.information'), \
+             patch('sharing_ui.QMessageBox.warning', side_effect=lambda *args: self.fail(str(args[-1]))), \
+             patch('crop_data.CropStore.export_document', side_effect=lambda *_, **__:json.loads(packed(self.summary))):
+            export_markings(viewer, parent)
+            export_markings(viewer, parent)
+        later, earlier = list_versions(folder)
+        self.assertEqual(later.parent_id, earlier.id)
+        self.assertEqual(later.author, 'Reviewer One')
+        self.assertNotEqual(later.path.name, earlier.path.name)
+        self.assertTrue(later.path.is_file() and earlier.path.is_file())
 
     def test_source_archive_contains_only_source_and_build_instructions(self):
         import zipfile

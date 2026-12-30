@@ -94,27 +94,34 @@ def ready(viewer, parent):
 
 def export_markings(viewer, parent=None, range_overrides=()):
     from alpha_viewer import VERSION, BUILD
+    from review_sharing import stamp
+    from review_versions import new_version
+    from review_versions_ui import author_name, remember_version, versions_folder, workspace_parent
 
     parent = parent or viewer
     if not ready(viewer, parent):
         return
-    suggested = library_paths.TEST_SUPPORT / 'Exports/good_channels.json'
-    path, _ = QFileDialog.getSaveFileName(parent, 'Export all markings and saved sorts', str(suggested), 'JSON (*.json)')
-    if not path:
+    author = author_name(parent)
+    if author is None:
         return
     database = viewer.flags.path
+    root = viewer.root
+    folder = versions_folder()
+    version = new_version(author, workspace_parent(database, root))
+    path = folder / f'good_channels-{stamp()}-{version["id"][:12]}.json'
     # Make even a newly opened, unmarked library exportable.
     viewer.flags.connect().commit()
-    result = SharingProgress(parent, 'Exporting all markings', lambda **callbacks: export_review(
-        path, database, viewer.root, viewer.catalog, version=VERSION, build=BUILD,
-        data_dir=library_paths.data_dir(viewer.root), range_overrides=range_overrides, **callbacks)).run()
+    result = SharingProgress(parent, 'Saving Good Channels version', lambda **callbacks: export_review(
+        path, database, root, viewer.catalog, version=VERSION, build=BUILD,
+        data_dir=database.parent, range_overrides=range_overrides,
+        version_metadata=version, **callbacks)).run()
     if result:
-        QMessageBox.information(parent, 'All markings exported',
-                                f'{result["recordings"]} recordings exported with comments, sorts, reviews, '
-                                f'channel choices, EMG spans and histories.\n\n'
-                                f'Share both files:\n{result["path"]}\n\n{result["source"]}\n\n'
-                                'Your collaborator can build this source and choose File → Import markings… '
-                                'with their matching raw_UCSF folder. Existing exports were kept.')
+        remember_version(database, root, version['id'])
+        QMessageBox.information(parent, 'Version saved',
+                                f'{result["recordings"]} recordings saved to:\n{result["path"]}\n\n'
+                                'Open Good Channels History to compare this version with another. '
+                                'Share the JSON and its companion source ZIP when your collaborator '
+                                'needs to build or import it.')
 
 
 def activate(viewer, workspace):
@@ -134,8 +141,12 @@ def activate(viewer, workspace):
 def import_markings(viewer):
     if not ready(viewer, viewer):
         return
+    from review_versions_ui import versions_folder
+
+    folder = versions_folder()
+    start = folder if folder.is_dir() else library_paths.TEST_SUPPORT / 'Exports'
     path, _ = QFileDialog.getOpenFileName(viewer, 'Import complete good_channels.json',
-                                         str(library_paths.TEST_SUPPORT / 'Exports'), 'JSON (*.json)')
+                                         str(start), 'JSON (*.json)')
     if not path:
         return
     result = SharingProgress(viewer, 'Importing a separate review copy', lambda **callbacks: import_review(

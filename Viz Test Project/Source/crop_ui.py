@@ -514,6 +514,9 @@ class CropDialog(QDialog):
         self.ecog=QListWidget();self.ecog.setFlow(QListView.LeftToRight);self.ecog.setWrapping(True);self.ecog.setResizeMode(QListView.Adjust)
         self.ecog.setSpacing(4);rl.addWidget(self.ecog)
         bottom=QHBoxLayout();self.message=QLabel();self.message.setWordWrap(True);bottom.addWidget(self.message,1)
+        from review_versions_ui import open_history
+        history_button=QPushButton('Good Channels History…')
+        history_button.clicked.connect(lambda:open_history(self));bottom.addWidget(history_button)
         self.export_button=QPushButton('Export good_channels.json');bottom.addWidget(self.export_button)
         self.next_recording_button=QPushButton('Next recording');bottom.addWidget(self.next_recording_button)
         self.next_patient_button=QPushButton('Next patient');bottom.addWidget(self.next_patient_button)

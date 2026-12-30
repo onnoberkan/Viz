@@ -7,8 +7,8 @@ import sqlite3
 import sys
 import time
 APP_STARTED = time.perf_counter()
-VERSION = '3.7.17'
-BUILD = '102'
+VERSION = '3.7.18'
+BUILD = '103'
 import numpy as np
 from PySide6.QtCore import Qt, QObject, Signal, QRunnable, QThreadPool, QTimer, QEvent
 from PySide6.QtGui import QColor, QBrush, QIcon, QPixmap, QPainter
@@ -202,7 +202,9 @@ class Viewer(QMainWindow):
         menu=self.menuBar().addMenu('File')
         for title,fn in [('Choose folder…',self.choose_folder),('Refresh',self.scan),('Reset view',self.reset_view),('Save image…',self.save_image),('Recording details…',self.details)]:menu.addAction(title).triggered.connect(fn)
         from sharing_ui import export_markings, import_markings, use_local_markings, choose_markings_copy
+        from review_versions_ui import open_history
         menu.addSeparator()
+        menu.addAction('Good Channels History…').triggered.connect(lambda:open_history(self))
         menu.addAction('Export all markings…').triggered.connect(lambda:export_markings(self))
         menu.addAction('Import markings…').triggered.connect(lambda:import_markings(self))
         menu.addAction('Choose saved markings…').triggered.connect(lambda:choose_markings_copy(self))

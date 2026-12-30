@@ -251,7 +251,7 @@ def compact_snapshot_sorts(connection, progress, cancelled):
 
 
 def export_review(target, database, root, catalog, *, version, build, data_dir,
-                  range_overrides=(), progress=lambda message: None, cancelled=lambda: False):
+                  range_overrides=(), version_metadata=None, progress=lambda message: None, cancelled=lambda: False):
     """Export a consistent copy of current sorts and annotations in compact form."""
     from crop_data import CropStore
     from recording_flags import RecordingFlags
@@ -287,6 +287,8 @@ def export_review(target, database, root, catalog, *, version, build, data_dir,
                         'source_archive': {'filename': companion, 'sha256': code_sha,
                                            'zip_base64': base64.b64encode(code).decode('ascii')},
                         'range_overrides': sorted(range_overrides)}
+            if version_metadata is not None:
+                manifest['version'] = version_metadata
             checksums = {'manifest': hashlib.sha256(packed(manifest).encode()).hexdigest(), 'tables': {}}
             partial = Path(scratch) / 'export.json'
             with partial.open('w', encoding='utf-8', newline='\n') as output:
@@ -535,6 +537,7 @@ def import_review(source, root, support, *, progress=lambda message: None, cance
                 (scratch / 'import-report.json').write_text(packed({
                     'source_export': str(source.resolve()), 'created_at': manifest['created_at'],
                     'app_version': manifest['app_version'], 'app_build': manifest['app_build'],
+                    'version_id': manifest.get('version', {}).get('id'),
                     'original_checksums': checksums, 'tables': counts, 'sort_signature_changes': report}), encoding='utf-8')
             check(cancelled)
         finally:
