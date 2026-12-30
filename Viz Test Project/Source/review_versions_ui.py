@@ -353,4 +353,8 @@ class HistoryDialog(QDialog):
 
 
 def open_history(parent):
-    HistoryDialog(parent).exec()
+    dialog = HistoryDialog(parent)
+    try:
+        dialog.exec()
+    finally:
+        dialog.deleteLater()

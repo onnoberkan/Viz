@@ -4,7 +4,7 @@ from pathlib import Path
 import threading
 
 from PySide6.QtCore import QObject, Signal, QRunnable, QThreadPool, Qt, Slot
-from PySide6.QtWidgets import (QDialog, QVBoxLayout, QLabel, QProgressBar, QPushButton,
+from PySide6.QtWidgets import (QApplication, QDialog, QVBoxLayout, QLabel, QProgressBar, QPushButton,
                                QFileDialog, QInputDialog, QMessageBox)
 
 import library_paths
@@ -69,16 +69,27 @@ class SharingProgress(QDialog):
         self.cancel_button.setEnabled(False)
 
     def closeEvent(self, event):
-        self.reject()
-        event.ignore()
+        # Qt closes modal windows when quitting. Allow the close and cancel
+        # the operation, then application shutdown can drain the worker pool.
+        self.stop.set()
+        self.done(QDialog.Rejected)
+        event.accept()
 
     def run(self):
-        QThreadPool.globalInstance().start(self.task)
-        self.exec()
-        if self.error and not isinstance(self.error, InterruptedError):
-            QMessageBox.warning(self.parentWidget(), 'Sharing did not finish',
-                                f'{self.error}\n\nExisting recordings and markings have been kept.')
-        return self.result_value
+        app = QApplication.instance()
+        cancel = self.stop.set
+        app.aboutToQuit.connect(cancel)
+        try:
+            QThreadPool.globalInstance().start(self.task)
+            self.exec()
+            if self.error and not self.stop.is_set() and not isinstance(self.error, InterruptedError):
+                QMessageBox.warning(self.parentWidget(), 'Sharing did not finish',
+                                    f'{self.error}\n\nExisting recordings and markings have been kept.')
+            return self.result_value
+        finally:
+            cancel()
+            app.aboutToQuit.disconnect(cancel)
+            self.deleteLater()
 
 
 def ready(viewer, parent):

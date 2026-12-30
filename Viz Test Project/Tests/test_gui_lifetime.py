@@ -107,5 +107,101 @@ class GuiLifetimeTests(unittest.TestCase):
             gc.callbacks.remove(on_collection)
         ''')
 
+    def test_quit_destroys_history_widgets_after_workers_stop(self):
+        self.run_gui('''
+            import threading, time
+            from pathlib import Path
+            from unittest.mock import patch
+            from PySide6.QtCore import QTimer
+            from PySide6.QtWidgets import QApplication, QPushButton
+            from shiboken6 import isValid
+            import alpha_viewer
+            from gui_lifetime import shutdown_gui_application
+            from review_versions_ui import HistoryDialog, open_history
+
+            app = QApplication([])
+            with patch('alpha_viewer.QTimer.singleShot'):
+                viewer = alpha_viewer.Viewer(Path('/private/tmp/viz-gc-test-unused-raw'))
+            viewer.show()
+            started = threading.Event()
+            completed = threading.Event()
+            destroyed = []
+            dialogs = []
+
+            def work():
+                started.set()
+                time.sleep(.06)
+                completed.set()
+
+            def make_history(parent):
+                dialog = HistoryDialog(parent)
+                dialogs.append(dialog)
+                button = dialog.findChild(QPushButton)
+                button.destroyed.connect(lambda: destroyed.append(
+                    (completed.is_set(), QApplication.instance() is app)))
+                return dialog
+
+            def compare_during_quit():
+                viewer.submit('quality', work, lambda _: None, viewer.quality_pool)
+                assert started.wait(1.)
+                QTimer.singleShot(0, app.quit)
+                open_history(viewer)
+
+            QTimer.singleShot(0, compare_during_quit)
+            with patch('review_versions_ui.HistoryDialog', side_effect=make_history):
+                assert app.exec() == 0
+            shutdown_gui_application(app, viewer)
+            assert completed.is_set()
+            assert destroyed == [(True, True)], destroyed
+            assert not isValid(viewer) and not isValid(dialogs[0])
+            assert QApplication.instance() is None
+        ''')
+
+    def test_quit_cancels_pending_sharing_before_destroying_qt(self):
+        self.run_gui('''
+            from threading import Event
+            from time import sleep
+            from PySide6.QtCore import QTimer
+            from PySide6.QtWidgets import QApplication, QMainWindow
+            from shiboken6 import isValid
+            from gui_lifetime import install_gui_garbage_collection, shutdown_gui_application
+            from sharing_ui import SharingProgress
+
+            app = QApplication([])
+            install_gui_garbage_collection()
+            started, cancelled, worker_stopped = Event(), Event(), Event()
+            retained = []
+
+            def compare(*, progress, cancelled):
+                started.set()
+                while not cancelled():
+                    sleep(.001)
+                worker_stopped.set()
+                raise InterruptedError()
+
+            def open_job():
+                dialog = SharingProgress(None, 'Comparing saved versions', compare)
+                retained.append(dialog)
+                def quit_when_running():
+                    if started.is_set():
+                        app.quit()
+                    else:
+                        QTimer.singleShot(5, quit_when_running)
+                QTimer.singleShot(0, quit_when_running)
+                assert dialog.run() is None
+                assert dialog.stop.is_set()
+                cancelled.set()
+
+            guard = QMainWindow()
+            guard.show()
+            QTimer.singleShot(0, open_job)
+            assert app.exec() == 0
+            guard.deleteLater()
+            shutdown_gui_application(app)
+            assert cancelled.is_set() and worker_stopped.is_set()
+            assert retained and not isValid(retained[0])
+            assert QApplication.instance() is None
+        ''')
+
 
 if __name__=='__main__':unittest.main()

@@ -72,4 +72,4 @@ from alpha_viewer import main  # noqa: E402
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

@@ -7,8 +7,8 @@ import sqlite3
 import sys
 import time
 APP_STARTED = time.perf_counter()
-VERSION = '3.7.18'
-BUILD = '103'
+VERSION = '3.7.19'
+BUILD = '104'
 import numpy as np
 from PySide6.QtCore import Qt, QObject, Signal, QRunnable, QThreadPool, QTimer, QEvent
 from PySide6.QtGui import QColor, QBrush, QIcon, QPixmap, QPainter
@@ -22,7 +22,7 @@ import theme
 import patient_targets
 import hemispheres
 import library_paths
-from gui_lifetime import install_gui_garbage_collection
+from gui_lifetime import install_gui_garbage_collection, shutdown_gui_application
 from recording_flags import RecordingFlags
 from crop_data import CropStore
 from emg_display import UPPER_ENVELOPE_MS
@@ -130,6 +130,7 @@ class HeightGrip(QWidget):
 class Viewer(QMainWindow):
     def __init__(self,root):
         super().__init__();install_gui_garbage_collection()
+        self.closing=False
         self.root=Path(root);self.pool=QThreadPool(self);self.pool.setMaxThreadCount(2)
         self.quality_pool=QThreadPool(self);self.quality_pool.setMaxThreadCount(1)
         self.revisions={};self.callbacks={};self.catalog={};self.views=[];self.view=None;self.patient=None;self.loaded=[];self.ready=False;self.error='';self.issues=[]
@@ -257,10 +258,11 @@ class Viewer(QMainWindow):
         self.trace=self.plot();self.trace.setLabel('left','Amplitude');self.trace.setLabel('bottom','Recorded time (s)');self.trace_layout.addWidget(self.trace,1);self.traces=[self.trace]
         self.depth=self.plot();self.depth.setLabel('left','Depth (mm)');self.depth.setLabel('bottom','Recorded time (s)');self.depth.setXLink(self.trace);self.depth.setMouseEnabled(x=False,y=False);self.depth.height_key=('depth',);self.plots_layout.addWidget(self.depth,1);self.plots_layout.addStretch(0);self.depth.hide()
     def submit(self,key,fn,callback,pool=None):
+        if self.closing:return
         revision=self.revisions.get(key,0)+1;self.revisions[key]=revision;self.callbacks[key]=callback
         task=Task(key,revision,fn);task.signals.done.connect(self.done);(pool or self.pool).start(task)
     def done(self,key,revision,result,error):
-        if revision!=self.revisions.get(key):return
+        if self.closing or revision!=self.revisions.get(key):return
         if key=='sort' and error:
             if self.sort_dialog:self.sort_dialog.failed(error)
             return
@@ -703,7 +705,9 @@ class Viewer(QMainWindow):
             self.revisions['crop_emg']=self.revisions.get('crop_emg',0)+1
             if self.crop_dialog is dialog:self.crop_dialog=None
             dialog.deleteLater()
-            if self.show_movement.isChecked() or (dialog.good_filter_changed and self.recording_filter_active()):self.list_patients(self.catalog)
+            if not self.closing and (self.show_movement.isChecked() or
+                                     (dialog.good_filter_changed and self.recording_filter_active())):
+                self.list_patients(self.catalog)
         dialog.finished.connect(finished);dialog.show()
     def show_crop_recording(self,view):
         identity=self.flags.identity(view)[0]
@@ -1179,18 +1183,36 @@ class Viewer(QMainWindow):
         units='\n'.join(f'{c.name}: {voltage_calibration(c).detail}' for c in self.selected_channels)
         box=QMessageBox(self);box.setWindowTitle('Recording details');box.setText('Original MAP, MPX or PLX files. Calibrated voltage axes use µV. Uncalibrated axes require acquisition calibration. File gaps removed; within-file gaps retained. Depth uses the signed filename value in millimeters.');box.setDetailedText(files+'\n\n'+units+'\n\n'+'\n'.join(self.issues));box.exec()
     def closeEvent(self,event):
-        if not self.save_neuron_note():event.ignore();return
-        if self.emg_psd_dialog:self.emg_psd_dialog.shutdown()
-        if self.crop_dialog:self.crop_dialog.close()
-        if self.clinical_dialog:self.clinical_dialog.close()
-        for window in list(self.recording_windows.values()):window.close()
+        if not self.closing and not self.save_neuron_note():
+            event.ignore()
+            return
+        self.shutdown()
+        super().closeEvent(event)
+
+    def shutdown(self):
+        if self.closing:
+            return
+        self.closing = True
+        self.trace_timer.stop()
+        for key in self.revisions:
+            self.revisions[key] += 1
+        if self.emg_psd_dialog:
+            self.emg_psd_dialog.shutdown()
+        for dialog in (self.crop_dialog, self.spectrum_dialog, self.clinical_dialog):
+            if dialog:
+                dialog.close()
+        for window in list(self.recording_windows.values()):
+            window.close()
         self.cancel_features()
         self.cancel_spike_sorting()
-        self.trace_timer.stop();self.revisions['trace']=self.revisions.get('trace',0)+1
-        self.revisions['quality']=self.revisions.get('quality',0)+1
-        self.pool.clear();self.pool.waitForDone()
-        if self.flags:self.flags.close()
-        super().closeEvent(event)
+        for pool in (self.pool, self.quality_pool):
+            pool.clear()
+        for pool in (self.pool, self.quality_pool):
+            pool.waitForDone()
+        self.callbacks.clear()
+        if self.flags:
+            self.flags.close()
+
 
 def default_root():
     if getattr(sys,'frozen',False):
@@ -1204,23 +1226,32 @@ def main():
     imports_ready=time.perf_counter()
     app=QApplication(sys.argv[:1]);install_gui_garbage_collection();theme.apply(app)
     application_ready=time.perf_counter()
-    root=args.root or default_root()
-    if not args.root and os.environ.get('VIZ_TEST_SUPPORT'):
-        from recording_locator import find_library, save_library, valid_library
-        support=Path(os.environ['VIZ_TEST_SUPPORT'])
-        root=find_library(default_root(),support)
-        if root is None:
-            while True:
-                chosen=QFileDialog.getExistingDirectory(None,'Choose your raw_UCSF recordings folder',str(Path.home()))
-                if not chosen:return
-                if valid_library(chosen):
-                    root=save_library(support,chosen)
-                    break
-                QMessageBox.warning(None,'Choose recordings folder',
-                                    'Choose the raw_UCSF folder containing patient folders.')
-        os.environ['VIZ_TEST_RECORDINGS']=str(root)
-        library_paths.TEST_RECORDINGS=Path(root)
-    w=Viewer(library_paths.open_root(root));w.show()
+    w = None
+    try:
+        root=args.root or default_root()
+        if not args.root and os.environ.get('VIZ_TEST_SUPPORT'):
+            from recording_locator import find_library, save_library, valid_library
+            support=Path(os.environ['VIZ_TEST_SUPPORT'])
+            root=find_library(default_root(),support)
+            if root is None:
+                while True:
+                    chosen=QFileDialog.getExistingDirectory(None,'Choose your raw_UCSF recordings folder',str(Path.home()))
+                    if not chosen:return
+                    if valid_library(chosen):
+                        root=save_library(support,chosen)
+                        break
+                    QMessageBox.warning(None,'Choose recordings folder',
+                                        'Choose the raw_UCSF folder containing patient folders.')
+            os.environ['VIZ_TEST_RECORDINGS']=str(root)
+            library_paths.TEST_RECORDINGS=Path(root)
+        w = Viewer(library_paths.open_root(root))
+        w.show()
+        return run_viewer(app, w, args, imports_ready, application_ready)
+    finally:
+        shutdown_gui_application(app, w)
+
+
+def run_viewer(app, w, args, imports_ready, application_ready):
     window_ready=time.perf_counter()
     if args.startup_test:
         import cProfile
@@ -1697,5 +1728,8 @@ def main():
                     w.feature_dialog.plot_dialog.grab().save(str(args.smoke_test.with_name(args.smoke_test.stem+'-plot.png')))
             args.smoke_test.write_text(json.dumps(report,indent=2));w.grab().save(str(args.smoke_test.with_suffix('.png')));w.close();app.exit(1 if w.error else 0)
         timer=QTimer(app,interval=200);timer.timeout.connect(check);timer.start();QTimer.singleShot(240000,lambda:app.exit(2))
-    sys.exit(app.exec())
-if __name__=='__main__':main()
+    return app.exec()
+
+
+if __name__ == '__main__':
+    sys.exit(main())

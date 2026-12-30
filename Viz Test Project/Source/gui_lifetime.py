@@ -1,5 +1,7 @@
 """Keep Python's cyclic cleanup of Qt wrappers on the GUI thread."""
-from PySide6.QtCore import QThread
+import gc
+
+from PySide6.QtCore import QCoreApplication, QEvent, QThread, QThreadPool
 from PySide6.QtWidgets import QApplication
 
 
@@ -22,3 +24,23 @@ def install_gui_garbage_collection():
         collector.timer.setParent(app)
         app._viz_gui_garbage_collector=collector
     return collector
+
+def shutdown_gui_application(app, window=None):
+    """Destroy the widget tree before PySide's interpreter-exit cleanup."""
+    collector = getattr(app, '_viz_gui_garbage_collector', None)
+    if collector is not None:
+        collector.timer.stop()
+    try:
+        if window is not None:
+            window.close()
+            window.shutdown()
+        pool = QThreadPool.globalInstance()
+        pool.clear()
+        pool.waitForDone()
+        if window is not None:
+            window.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        gc.collect()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    finally:
+        app.shutdown()
