@@ -398,8 +398,9 @@ class EmgPanel(TracePanel):
 
 
 class CropDialog(QDialog):
-    def __init__(self, viewer, views):
+    def __init__(self, viewer, views, *, read_only=False, emg_focus=None):
         super().__init__(viewer)
+        self.read_only=read_only;self.emg_focus=emg_focus
         self.viewer=viewer;self.flags=viewer.flags;self.store=CropStore(self.flags)
         self.patient=viewer.patient;self.views=[];self.pending_patient=None;self.changing_recording=False
         self.view=None;self.review=None;self.channels=[];self.sorted={};self.roles={};self.emg_panels={};self.emg_revision=0;self.locked=True;self.matching=False
@@ -467,7 +468,12 @@ class CropDialog(QDialog):
         self.emg_center_raw.setToolTip('Remove each displayed run’s mean from the gray trace only, to compare shapes around zero. Stored samples and derived traces are unchanged.')
         self.emg_center_raw.toggled.connect(self.refresh_emg_baselines);filter_row.addWidget(self.emg_center_raw)
         filter_row.addStretch(1);rl.addWidget(self.emg_filter_controls)
-        self.emg_filter_legend=QWidget();trace_row=QHBoxLayout(self.emg_filter_legend)
+        self.emg_filter_legend=QWidget()
+        if self.read_only:
+            trace_layout=QVBoxLayout(self.emg_filter_legend);trace_layout.setContentsMargins(0,0,0,0)
+            trace_row=QHBoxLayout();trace_layout.addLayout(trace_row)
+        else:
+            trace_row=QHBoxLayout(self.emg_filter_legend)
         trace_row.setContentsMargins(0,0,0,0);trace_row.addWidget(QLabel('Show:'))
         self.emg_trace_checks={}
         for name,label,color in (('raw','Raw EMG','#777D87'),('bandpass','Bandpassed','#2878B5'),
@@ -491,7 +497,7 @@ class CropDialog(QDialog):
             box.setMinimumWidth(78);box.setMaximumWidth(95);box.setKeyboardTracking(False);box.setEnabled(False)
             box.setToolTip(f'{label} frequency for the absolute power trace. Separate from the EMG bandpass filter. Mean removed before each PSD; the window stays 1 second.')
             box.valueChanged.connect(self.power_band_changed);trace_row.addWidget(box)
-        trace_row.insertWidget(trace_row.indexOf(self.emg_power_high),QLabel('to'))
+        power_to=QLabel('to');trace_row.insertWidget(trace_row.indexOf(self.emg_power_high),power_to)
         trace_row.addStretch(1);rl.addWidget(self.emg_filter_legend)
         self.emg_filter_status=QLabel();self.emg_filter_status.setWordWrap(True);self.emg_filter_status.hide();rl.addWidget(self.emg_filter_status)
         self.emg_filter_timer=QTimer(self);self.emg_filter_timer.setSingleShot(True);self.emg_filter_timer.setInterval(200)
@@ -522,6 +528,26 @@ class CropDialog(QDialog):
         self.next_patient_button=QPushButton('Next patient');bottom.addWidget(self.next_patient_button)
         for button in (self.next_recording_button,self.next_patient_button):button.setAutoDefault(False)
         rl.addLayout(bottom)
+        if self.read_only:
+            left.hide()
+            self.lock_button.hide()
+            for button in (history_button,self.export_button,self.next_recording_button,self.next_patient_button):
+                button.hide()
+            for widget in (self.emg_psd_select,self.emg_psd_hint,self.emg_psd_button):
+                widget.hide()
+            # Wrap the trace controls to fit one side of a comparison.
+            power_row=QHBoxLayout()
+            for widget in (self.emg_power,self.emg_power_low,power_to,self.emg_power_high):
+                trace_row.removeWidget(widget);power_row.addWidget(widget)
+            power_row.addStretch()
+            trace_layout.addLayout(power_row)
+            self.kinds['tremor'].setText('Tremor')
+            self.kinds['tremor'].setToolTip(SPAN_TYPES['tremor'])
+            self.heading.setWordWrap(True)
+            self.emg_display_options=QCheckBox('EMG display options')
+            self.emg_display_options.toggled.connect(self.emg_filter_controls.setVisible)
+            self.emg_display_options.toggled.connect(self.emg_filter_legend.setVisible)
+            rl.insertWidget(rl.indexOf(self.emg_filter_controls),self.emg_display_options)
         self.recordings.currentRowChanged.connect(self.select_recording)
         self.spike_channel.currentIndexChanged.connect(self.choose_spike_channel)
         self.crop_button.clicked.connect(self.compute_crop)
@@ -564,7 +590,7 @@ class CropDialog(QDialog):
             self.emg_revision+=1;self.pending_patient=None
             self.patient=name;self.view=None;self.review=None;self.message.clear()
             self.views=[view for view in views if view.sources and
-                        all(source.path.suffix.lower() in ('.map','.plx') for source in view.sources)]
+                        (self.read_only or all(source.path.suffix.lower() in ('.map','.plx') for source in view.sources))]
             self.setWindowTitle(f'Crop Data · {name}')
             self.recordings.blockSignals(True);self.recordings.clear()
             for view in self.views:self.recordings.addItem(view.label)
@@ -594,6 +620,7 @@ class CropDialog(QDialog):
         finally:self.setUpdatesEnabled(updates)
 
     def update_navigation(self):
+        if self.read_only:return
         ready = self.pending_patient is None
         following = bool(self.later_patients())
         more_recordings = self.recordings.currentRow() + 1 < len(self.views)
@@ -671,6 +698,7 @@ class CropDialog(QDialog):
         self.viewer.submit('library', lambda: reader.recordings(paths, cache), loaded)
 
     def save(self):
+        if self.read_only:return False
         if self.view is None:return False
         try:self.store.save(self.view,self.patient,self.review)
         except (OSError,sqlite3.Error,ValueError,TypeError) as error:
@@ -688,7 +716,7 @@ class CropDialog(QDialog):
         self.recording_status.setVisible(not self.good_saved)
 
     def mark_good_recording(self, good):
-        if self.view is None:return
+        if self.read_only or self.view is None:return
         requested_good=good
         try:good=self.flags.set_good(self.view,self.patient,good)
         except (OSError,sqlite3.Error,ValueError,TypeError) as error:
@@ -728,7 +756,9 @@ class CropDialog(QDialog):
             # Opening a recording always starts at Span, regardless of its last crop choice.
             reset_range=self.review.crop_basis!='span'
             previous_count=self.review.requested_spikes
-            self.review.crop_basis='span';self.review.crop=None;self.review.requested_spikes=None
+            if not self.read_only or self.emg_focus:
+                self.review.crop_basis='whole_recording' if self.read_only else 'span'
+                self.review.crop=None;self.review.requested_spikes=None
             self.good_selectors=self.store.load_good_ecog(self.patient)
             self.channels=reader.channel_options(self.view,self.viewer.source_cache)
             self.roles=ChannelRoleStore(self.flags).load(self.view)
@@ -741,9 +771,9 @@ class CropDialog(QDialog):
             self.spike_candidates.sort(key=lambda c:channel_identity(c) not in self.sorted)
         except (OSError,sqlite3.Error,ValueError,TypeError,KeyError) as error:
             QMessageBox.warning(self,'Cannot load crop review',str(error));return
-        if reset_range and not self.save():return
+        if not self.read_only and reset_range and not self.save():return
         self.heading.setText(Path(self.view.label).stem)
-        self.sync_good_recording(self.view,good);self.good_recording.setEnabled(True)
+        self.sync_good_recording(self.view,good);self.good_recording.setEnabled(not self.read_only)
         self.spike_channel.blockSignals(True);self.spike_channel.clear()
         for channel in self.spike_candidates:
             key=channel_identity(channel)
@@ -768,7 +798,7 @@ class CropDialog(QDialog):
         self.show_emg()
 
     def choose_spike_channel(self):
-        if self.review is None:return
+        if self.read_only or self.review is None:return
         key=self.spike_channel.currentData()
         if key==self.review.spike_channel:return
         self.review.spike_channel=key;self.review.crop=None;self.review.detected_spikes=0
@@ -802,6 +832,7 @@ class CropDialog(QDialog):
                                 self.sorted[key][1] if key in self.sorted else None,decision)
 
     def compute_crop(self):
+        if self.read_only:return
         key=self.spike_channel.currentData()
         if self.crop_mode.currentData()=='first_n_spikes' and key not in self.sorted:
             self.message.setText('A compatible saved spike sort is needed to crop to the first N spikes.');return
@@ -826,6 +857,7 @@ class CropDialog(QDialog):
             else:self.viewer.apply_crop_view(force=True)
 
     def mark_ecog(self,_item):
+        if self.read_only:return
         if self.view is None:return
         visible={self.flags.channel_selector(tuple(json.loads(self.ecog.item(i).data(Qt.UserRole))))
                  for i in range(self.ecog.count())}
@@ -843,7 +875,7 @@ class CropDialog(QDialog):
         self.emg_panels={};self.selected=None;self.history=[]
         page=QWidget();layout=QVBoxLayout(page);layout.setSizeConstraint(QLayout.SetMinimumSize)
         for channel in self.channels:
-            if role_for(channel,self.roles)!='EMG':continue
+            if role_for(channel,self.roles)!='EMG' and channel_identity(channel)!=self.emg_focus:continue
             panel=EmgPanel(self,channel);self.emg_panels[panel.key]=panel;layout.addWidget(panel)
         if self.emg_panels:panel.plot.setLabel('bottom','Time (s)')
         else:layout.addWidget(QLabel('No EMG in this recording.'))
@@ -853,11 +885,14 @@ class CropDialog(QDialog):
         self.emg_scroll.setWidget(page)
         self.emg_key.setVisible(bool(self.emg_panels));self.set_locked(True)
         self.emg_psd_select.setEnabled(bool(self.emg_panels))
-        self.emg_filter_controls.setVisible(bool(self.emg_panels))
-        self.emg_filter_legend.setVisible(bool(self.emg_panels))
+        if self.read_only:self.emg_display_options.setVisible(bool(self.emg_panels))
+        show_options=bool(self.emg_panels) and (not self.read_only or self.emg_display_options.isChecked())
+        self.emg_filter_controls.setVisible(show_options)
+        self.emg_filter_legend.setVisible(show_options)
         self.load_emg()
 
     def set_locked(self,locked):
+        locked=locked or self.read_only
         if not locked and self.emg_psd_select.isChecked():self.emg_psd_select.setChecked(False)
         self.locked=locked;self.lock_button.setText('Unlock to edit' if locked else 'Lock')
         self.emg_tools.setVisible(not locked and bool(self.emg_panels));self.kinds['erase'].setText('Not marked' if locked else 'Erase')

@@ -43,8 +43,9 @@ class SpectrumDialog(QDialog):
     requestNotched = Signal(object)
     saveLabels = Signal(object)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, read_only=False):
         super().__init__(parent)
+        self.read_only = read_only
         self.setWindowTitle('Spectra')
         self.resize(980, 600)
         self.channels, self.qualities, self.checked = [], {}, None
@@ -138,7 +139,7 @@ class SpectrumDialog(QDialog):
         current = self.list.currentItem().data(Qt.UserRole) if same and self.list.currentItem() else None
         self.channels, self.qualities = list(channels), dict(qualities)
         self.saved_roles=dict(saved_roles or {});self.can_label=can_label
-        self.label_button.setVisible(can_label)
+        self.label_button.setVisible(can_label and not self.read_only)
         self.heading.setText(title)
         missing = sum(1 for c in self.channels if c.key not in self.qualities)
         self.note.setText('Every recorded sample, anti-alias filtered and downsampled (ECoG, LFP and other inputs to about 1 kHz, '
@@ -179,7 +180,7 @@ class SpectrumDialog(QDialog):
                  (not self.can_label or role_for(c,self.saved_roles)=='Other'))}
 
     def edit_labels(self):
-        if not self.can_label:return
+        if not self.can_label or self.read_only:return
         editor=ChannelLabelDialog(self.channels,self.saved_roles,self)
         if editor.exec()==QDialog.Accepted:self.saveLabels.emit(editor.assignments())
 

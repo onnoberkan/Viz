@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 
 import library_paths
 from review_versions import add_version, compare_versions, list_versions, read_snapshot
+from review_preview import VIEWS
 
 
 def settings():
@@ -64,11 +65,11 @@ def remember_version(database, root, version_id):
 
 def compare_paths(before, after, *, progress, cancelled):
     progress('Reading the earlier version…')
-    left = read_snapshot(before, cancelled)
+    left = read_snapshot(before, cancelled, index_previews=True)
     progress('Reading the later version…')
-    right = read_snapshot(after, cancelled)
+    right = read_snapshot(after, cancelled, index_previews=True)
     progress('Comparing saved annotations…')
-    return left.version, right.version, compare_versions(left, right)
+    return left, right, compare_versions(left, right)
 
 
 def lines(marking):
@@ -120,6 +121,8 @@ class HistoryDialog(QDialog):
         self.versions = {}
         self.changes = []
         self.compared = None
+        self.previews = ()
+        self.viewer = getattr(parent, 'viewer', parent)
         layout = QVBoxLayout(self)
         actions = QHBoxLayout()
         self.folder_label = QLabel()
@@ -162,7 +165,13 @@ class HistoryDialog(QDialog):
         self.tree = QTreeWidget()
         self.tree.setHeaderHidden(True)
         self.tree.currentItemChanged.connect(self.show_change)
+        self.tree.itemActivated.connect(self.open_selected_preview)
         left_layout.addWidget(self.tree)
+        self.preview_button = QPushButton('Open comparison…')
+        self.preview_button.setEnabled(False)
+        self.preview_button.setAutoDefault(False)
+        self.preview_button.clicked.connect(self.open_selected_preview)
+        left_layout.addWidget(self.preview_button)
         main.addWidget(sidebar)
         panels = QSplitter(Qt.Horizontal)
         self.panes = []
@@ -233,6 +242,7 @@ class HistoryDialog(QDialog):
         if self.compared == pair:
             return
         self.changes = []
+        self.previews = ()
         self.show_tree()
         self.show_change(None)
         for header, title in zip(self.headers, ('Before', 'After')):
@@ -285,7 +295,9 @@ class HistoryDialog(QDialog):
                                  lambda **callbacks: compare_paths(left, right, **callbacks)).run()
         if result is None:
             return
-        earlier, later, self.changes = result
+        left_snapshot, right_snapshot, self.changes = result
+        earlier, later = left_snapshot.version, right_snapshot.version
+        self.previews = left_snapshot.preview, right_snapshot.preview
         self.compared = pair
         for header, version in zip(self.headers, (earlier, later)):
             header.setText(version.label)
@@ -320,11 +332,14 @@ class HistoryDialog(QDialog):
 
     def show_change(self, item, *_):
         index = item.data(0, Qt.UserRole) if item else None
-        if index is None:
+        change = self.changes[index] if index is not None else None
+        view = VIEWS.get(change.category) if change else None
+        self.preview_button.setText(f'Open {view} comparison…' if view else 'Open comparison…')
+        self.preview_button.setEnabled(bool(view and self.previews and getattr(self.viewer, 'root', None)))
+        if change is None:
             for pane in self.panes:
                 pane.clear()
             return
-        change = self.changes[index]
         left, right = lines(change.before), lines(change.after)
         left_events, right_events = changed_events(change)
         left += left_events
@@ -350,6 +365,33 @@ class HistoryDialog(QDialog):
                 selection.format.setProperty(QTextFormat.FullWidthSelection, True)
                 selections.append(selection)
             pane.setExtraSelections(selections)
+
+
+    def open_selected_preview(self, *_):
+        from review_preview import prepare_pair
+        from review_preview_ui import PreviewDialog
+        from sharing_ui import SharingProgress
+
+        if not self.preview_button.isEnabled():
+            return
+        item = self.tree.currentItem()
+        change = self.changes[item.data(0, Qt.UserRole)]
+        root = Path(self.viewer.root).resolve()
+        active = getattr(self.viewer, 'view', None)
+        active_paths = {str(s.path.resolve().relative_to(root)) for s in active.sources
+                        if s.path.resolve().is_relative_to(root)} if active else set()
+        indices = self.previews
+        versions = tuple(self.versions[key] for key in self.compared)
+        pair = SharingProgress(self, f'Opening {VIEWS[change.category]} comparison',
+                               lambda **callbacks: prepare_pair(root, indices, change, active_paths, **callbacks)).run()
+        if pair is None:
+            return
+        dialog = PreviewDialog(self, root, versions, change, pair)
+        try:
+            dialog.exec()
+        finally:
+            dialog.dispose()
+            dialog.deleteLater()
 
 
 def open_history(parent):

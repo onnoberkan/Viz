@@ -1,11 +1,13 @@
 """Saved good_channels versions and comparisons of their annotation rows."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import io
 import json
-from os import link
+from os import fstat, link
 from pathlib import Path
 import tempfile
 import uuid
@@ -93,6 +95,7 @@ class SortEvents:
 class Marking:
     value: object
     events: SortEvents | None = None
+    channel_key: str = ''
 
 
 @dataclass
@@ -100,6 +103,7 @@ class Snapshot:
     version: Version
     subjects: dict
     markings: dict
+    preview: PreviewIndex | None = None
 
 
 @dataclass
@@ -109,6 +113,7 @@ class Change:
     channel: str
     before: Marking | None
     after: Marking | None
+    subject_id: str = ''
 
     @property
     def status(self):
@@ -121,6 +126,43 @@ TRACKED_TABLES = {
     'patient_channel_labels', 'recording_channel_labels', 'patient_channels',
     'patient_channel_modes', 'spike_features',
 }
+
+
+PREVIEW_TABLES = {
+    'recording_flags', 'recording_spans', 'crop_reviews', 'spike_sorts',
+    'unit_acceptance', 'patient_good_ecog', 'patient_channel_labels',
+    'recording_channel_labels', 'channel_label_migrations',
+}
+
+
+def file_stamp(file):
+    stat = fstat(file.fileno())
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+@dataclass
+class PreviewIndex:
+    path: Path
+    stamp: tuple
+    raw_files: dict
+    sources: dict
+    layout: dict
+    offsets: dict
+
+    def rows(self, subjects, tables, cancelled):
+        with self.path.open(encoding='utf-8') as file:
+            if file_stamp(file) != self.stamp:
+                raise ValueError('This version changed on disk. Compare the versions again.')
+            for subject in subjects:
+                for table, offset in self.offsets.get(subject, ()):
+                    if table not in tables:
+                        continue
+                    check(cancelled)
+                    file.seek(offset)
+                    values = decode_row(parse(read_line(file).removeprefix(','))['values'])
+                    yield table, dict(zip(self.layout[table]['columns'], values, strict=True))
+            if file_stamp(file) != self.stamp:
+                raise ValueError('This version changed on disk. Compare the versions again.')
 
 
 def readable_channel(key):
@@ -139,8 +181,8 @@ def add_markings(markings, subjects, table, row):
     if 'source_files' in row:
         subjects[subject] = ' + '.join(json.loads(row['source_files']))
 
-    def add(category, value, key='', events=None):
-        markings[subject, category, key] = Marking(value, events)
+    def add(category, value, key='', events=None, channel_key=''):
+        markings[subject, category, key] = Marking(value, events, channel_key)
 
     if table == 'recording_flags':
         add('Recording quality', 'Good recording' if row['good'] else 'Not marked good')
@@ -155,7 +197,7 @@ def add_markings(markings, subjects, table, row):
                 add('EMG spans', [f'{span[0]}–{span[1]} s   '
                                   f'{(span[2] if len(span) > 2 and span[2] else "movement")}'
                                   for span in sorted(intervals, key=lambda span: tuple(span[:2]))],
-                    readable_channel(key))
+                    readable_channel(key), channel_key=key)
         if row['spike_channel']:
             add('Spike channel choice', readable_channel(row['spike_channel']))
         if row['crop_basis'] != 'span' and (row['crop_start'] is not None or row['requested_spikes'] is not None):
@@ -171,12 +213,12 @@ def add_markings(markings, subjects, table, row):
                  'Sample rate (Hz)': row['sampling_rate'],
                  'Sort settings': {name: p[name] for name in ('threshold_sd','filtering','filter_hz',
                                    'filter_order','refractory_ms','before_ms','after_ms','polarity') if name in p}}
-        add('Spike sort', value, readable_channel(row['channel_key']), events)
+        add('Spike sort', value, readable_channel(row['channel_key']), events, row['channel_key'])
     elif table == 'unit_acceptance':
         value = {'Decision': row['decision'], 'Selected cluster': row['selected_cluster'] + 1}
         value.update({key.replace('_', ' ').capitalize(): row[key] for key in
                       ('notes','cardiac','cardiac_evidence','distinct_waveforms','clear_refractory')})
-        add('Unit review', value, readable_channel(row['channel_key']))
+        add('Unit review', value, readable_channel(row['channel_key']), channel_key=row['channel_key'])
     elif table in ('patient_good_ecog', 'patient_channels'):
         selectors = json.loads(row['channel_selectors'])
         add('Good ECoG channels' if table == 'patient_good_ecog' else 'Visible channels',
@@ -184,27 +226,34 @@ def add_markings(markings, subjects, table, row):
     elif table == 'patient_channel_modes':
         add('Automatic channel selection', bool(row['automatic']))
     elif table == 'patient_channel_labels':
-        add('Channel label', row['label'], describe_selector(json.loads(row['channel_selector'])))
+        add('Channel label', row['label'], describe_selector(json.loads(row['channel_selector'])),
+            channel_key=row['channel_selector'])
     elif table == 'recording_channel_labels':
-        add('Legacy channel label', row['label'], readable_channel(row['channel_key']))
+        add('Legacy channel label', row['label'], readable_channel(row['channel_key']), channel_key=row['channel_key'])
     elif table == 'spike_features':
         results = json.loads(row['results'])
         results.pop('sort_token', None)
         add('Saved spike features', results, f'{readable_channel(row["channel_key"])} · {row["method"]}')
 
 
-def read_snapshot(path, cancelled=lambda: False):
+def read_snapshot(path, cancelled=lambda: False, *, index_previews=False):
     """Stream annotated values contained in an export and check their integrity."""
     path = Path(path)
     markings, subjects = {}, {}
+    offsets, sources = {}, {}
     with path.open(encoding='utf-8') as file:
+        stamp = file_stamp(file)
         version, manifest = read_header(file, path)
         layout = manifest['tables']
         if read_line(file) != '"review_rows":[':
             raise ValueError('This export is missing the saved annotations.')
         counts = dict.fromkeys(layout, 0)
         digests = {table: hashlib.sha256() for table in layout}
-        while (line := read_line(file)) != '],':
+        while True:
+            offset = file.tell() if index_previews else None
+            line = read_line(file)
+            if line == '],':
+                break
             check(cancelled)
             line = line.removeprefix(',')
             # The writer puts the table first. Skip decoding large legacy history arrays.
@@ -219,6 +268,14 @@ def read_snapshot(path, cancelled=lambda: False):
                 columns = layout[table]['columns']
                 row = dict(zip(columns, decode_row(parse(line)['values']), strict=True))
                 add_markings(markings, subjects, table, row)
+                if index_previews:
+                    subject = row.get('recording_id') or 'patient:' + (row.get('patient_key') or row['patient'])
+                    if 'source_files' in row:
+                        sources[subject] = json.loads(row['source_files'])
+                    if table in PREVIEW_TABLES:
+                        offsets.setdefault(subject, []).append((table, offset))
+            elif index_previews and table == 'channel_label_migrations':
+                offsets.setdefault('', []).append((table, offset))
         checksums = read_field(file, 'review_checksums')
         records = read_field(file, 'recordings', comma=False)
         if (read_line(file) != '}' or file.read(1)
@@ -230,11 +287,16 @@ def read_snapshot(path, cancelled=lambda: False):
         for entry in records:
             if entry.get('recording_relative_path'):
                 subjects.setdefault(entry['recording_id'], entry['recording_relative_path'])
+                if index_previews:
+                    sources.setdefault(entry['recording_id'], [entry['recording_relative_path']])
+        if file_stamp(file) != stamp:
+            raise ValueError('The version changed while it was being read.')
     for relative, identity in manifest['raw_files'].items():
         subjects[relative] = relative
         markings[relative, 'Source recording', ''] = Marking({'Bytes': identity['size'],
                                                                'SHA-256': identity['sha256']})
-    return Snapshot(version, subjects, markings)
+    preview = PreviewIndex(path, stamp, manifest['raw_files'], sources, layout, offsets) if index_previews else None
+    return Snapshot(version, subjects, markings, preview)
 
 
 def display_subject(subject, before, after):
@@ -253,7 +315,7 @@ def compare_versions(before, after):
             if left.events and right.events and left.events.digest == right.events.digest:
                 continue
         subject, category, channel = key
-        changes.append(Change(display_subject(subject, before, after), category, channel, left, right))
+        changes.append(Change(display_subject(subject, before, after), category, channel, left, right, subject))
     return sorted(changes, key=lambda change: (change.subject, change.category, change.channel))
 
 

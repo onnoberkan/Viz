@@ -399,6 +399,109 @@ class ReviewSharingTests(unittest.TestCase):
         self.assertFalse((self.support / 'active-review.txt').exists())
         dialog.close()
 
+    def test_visual_comparison_preserves_each_version_on_matching_raw_data(self):
+        import numpy as np
+        from PySide6.QtCore import QCoreApplication, QEvent, QThreadPool
+        from PySide6.QtWidgets import QApplication, QWidget
+        import alpha_reader as reader
+        from review_preview import prepare_pair
+        from review_preview_ui import PreviewDialog
+        from review_versions_ui import compare_paths, HistoryDialog
+        from spectrum_ui import SpectrumDialog
+        from spike_sort_ui import SortDialog
+
+        older = Path(self.export()['path'])
+        spike = reader.Channel('ContinuousChannel001', 20000, identity=tuple(json.loads(self.channel)))
+        emg = reader.Channel('EMG', 1000, identity=('EMG', 8, 1000, 1, 1))
+        ecog = reader.Channel('ContinuousChannel004', 1000, identity=('ContinuousChannel004', 4, 1000, 1, 1))
+        payload = io.BytesIO()
+        np.savez_compressed(payload, labels=np.array([0, 1, 1], dtype='int32'),
+                            run_indices=np.zeros(3, dtype='int32'), sample_indices=np.array([40000, 60000, 80000]))
+        with sqlite3.connect(self.database) as db:
+            db.execute("UPDATE recording_flags SET good=1")
+            db.execute("UPDATE crop_reviews SET tremors=?", (packed({packed(emg.key): [[1, 2, 'rest']]}),))
+            db.execute("UPDATE patient_channel_labels SET label='Other'")
+            db.execute("UPDATE spike_sorts SET events=?, selected_cluster=1, selected_spike_count=2", (payload.getvalue(),))
+            db.execute("UPDATE unit_acceptance SET selected_cluster=1, decision='rejected', notes='second review'")
+        newer = Path(self.export()['path'])
+        database_hash = file_hash(self.database)
+        raw = self.other / self.relative
+        stat = raw.stat()
+        raw_hash = file_hash(raw)
+        source = SimpleNamespace(path=raw, size=stat.st_size, mtime_ns=stat.st_mtime_ns, ctime_ns=stat.st_ctime_ns)
+        channels = [spike, emg, ecog]
+        view = reader.Trajectory(raw.name, [source], channels, 12.)
+
+        def read_channel(channel, start, end, *_):
+            samples = np.arange(round(start * channel.fs), round(end * channel.fs))
+            return [{'x': samples / channel.fs, 'y': samples % 101}]
+
+        callbacks = dict(progress=lambda _: None, cancelled=lambda: False)
+        left, right, changes = compare_paths(older, newer, **callbacks)
+        by_category = {change.category: change for change in changes}
+        app = QApplication.instance() or QApplication([])
+        parent = QWidget()
+        parent.root, parent.view = self.other, view
+        history = HistoryDialog(parent)
+        history.previews = (left.preview, right.preview)
+        dialogs = []
+        def dispose_windows():
+            for dialog in dialogs:
+                dialog.reject()
+            QThreadPool.globalInstance().waitForDone()
+            parent.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        self.addCleanup(dispose_windows)
+
+        def preview(category):
+            change = by_category[category]
+            history.changes = [change]
+            history.show_tree()
+            self.assertTrue(history.preview_button.isEnabled())
+            pair = prepare_pair(self.other, history.previews, change, (), **callbacks)
+            dialog = PreviewDialog(history, self.other, (left.version, right.version), change, pair)
+            dialogs.append(dialog)
+            return dialog
+
+        with (patch.object(reader, 'recordings', return_value=([view], [])),
+              patch.object(reader, 'channel_options', return_value=channels),
+              patch.object(reader, 'resolve_channels', side_effect=lambda items, *args, **kwargs: items),
+              patch.object(reader, 'read_channel', side_effect=read_channel),
+              patch('channel_quality.qualities', return_value={})):
+            for category in ('Recording quality', 'EMG spans'):
+                dialog = preview(category)
+                before, after = [pane.crop for pane in dialog.crop_panes]
+                self.assertFalse(before.good_recording.isChecked())
+                self.assertTrue(after.good_recording.isChecked())
+                self.assertFalse(after.good_recording.isEnabled())
+                self.assertTrue(after.lock_button.isHidden())
+                intervals = [next(iter(pane.emg_panels.values())).regions for pane in (before, after)]
+                self.assertEqual([len(regions) for regions in intervals], [2, 1])
+                self.assertEqual(intervals[1][0].saved, (1, 2))
+                self.assertTrue(QThreadPool.globalInstance().waitForDone(5000))
+                app.processEvents()
+                dialog.reject()
+
+            dialog = preview('Channel label')
+            spectra = [dialog.split.widget(i).findChild(SpectrumDialog) for i in range(2)]
+            self.assertEqual([p.saved_roles[ecog.key] for p in spectra], ['ECoG', 'Other'])
+            self.assertEqual([p.checked_keys() for p in spectra], [{ecog.key}, {ecog.key}])
+            self.assertTrue(all(p.label_button.isHidden() for p in spectra))
+            dialog.reject()
+
+            dialog = preview('Spike sort')
+            sorts = [dialog.split.widget(i).findChild(SortDialog) for i in range(2)]
+            self.assertEqual([p.result.selected for p in sorts], [0, 1])
+            np.testing.assert_array_equal(sorts[1].result.labels, [0, 1, 1])
+            np.testing.assert_array_equal(sorts[1].result.times, [2., 3., 4.])
+            self.assertEqual(sorts[1].review_notes.toPlainText(), 'second review')
+            self.assertTrue(all(p.accept_button.isHidden() and p.review_notes.isReadOnly() for p in sorts))
+            dialog.reject()
+
+        self.assertEqual(file_hash(self.database), database_hash)
+        self.assertEqual(file_hash(raw), raw_hash)
+        self.assertFalse((self.support / 'active-review.txt').exists())
+
     def test_export_button_saves_versions_to_configured_folder_with_linked_parent(self):
         from PySide6.QtWidgets import QApplication, QWidget
         from sharing_ui import export_markings

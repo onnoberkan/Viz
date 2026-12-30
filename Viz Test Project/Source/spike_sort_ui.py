@@ -75,8 +75,9 @@ class SortDialog(QDialog):
     reviewRequested = Signal(object)
     clearRequested = Signal()
 
-    def __init__(self, channel, span, parent=None):
+    def __init__(self, channel, span, parent=None, *, read_only=False):
         super().__init__(parent)
+        self.read_only=read_only
         self.channel=channel;self.span=span;self.result=None;self.error='';self.unsorted=True;self.saved_cluster=None;self.persisted_review=None
         self.setWindowTitle(f'Sort spikes · {channel.name}')
         self.setWindowModality(Qt.WindowModal)
@@ -155,6 +156,13 @@ class SortDialog(QDialog):
                           self.isi_plot,self.stability_plot,self.cardiac_plot)]
         for viewport in self.scroll_plots:viewport.installEventFilter(self)
         self.scroll.setToolTip('Scroll to move through sorting and review. Hold Control while scrolling over a graph to zoom.')
+
+        if self.read_only:
+            self.threshold.setReadOnly(True)
+            self.filtering.setEnabled(False)
+            self.review_notes.setReadOnly(True)
+            for button in (self.clear_button,self.apply_button,self.accept_button,self.reject_button):
+                button.hide()
 
     def eventFilter(self, watched, event):
         if (event.type()==QEvent.Wheel and watched in getattr(self,'scroll_plots',[])
@@ -253,8 +261,9 @@ class SortDialog(QDialog):
         self.enable_decisions(True)
         self.set_review(self.persisted_review if selected==self.saved_cluster else UnitReview(),remember=False)
         selected_count=int(mask.sum())
-        warning=(f'Warning: this cluster has {selected_count:,} spikes, fewer than 1,000. '
-                 'You can still accept this unit and use the whole recording or crop to a smaller number of spikes.') if selected_count<1000 else ''
+        warning=f'Warning: this cluster has {selected_count:,} spikes, fewer than 1,000.' if selected_count<1000 else ''
+        if warning and not self.read_only:
+            warning+=' You can still accept this unit and use the whole recording or crop to a smaller number of spikes.'
         self.spike_count_warning.setText(warning);self.spike_count_warning.setVisible(bool(warning))
         self.status.setText(f'{len(result.times):,} detected · {selected_count:,} in selected cluster. '
                             + (warning if warning else 'Scroll down for the 3 ms ISI check.'))
