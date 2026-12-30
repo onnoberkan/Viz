@@ -46,3 +46,4 @@ class SpanStore:
                 ON CONFLICT(recording_id) DO UPDATE SET start_seconds=excluded.start_seconds,
                 end_seconds=excluded.end_seconds,updated_at=strftime('%Y-%m-%d %H:%M:%f','now')''',
                 (key, sources, span.start, span.end))
+            self.flags.unmark_short_spans(connection)

@@ -7,8 +7,8 @@ import sqlite3
 import sys
 import time
 APP_STARTED = time.perf_counter()
-VERSION = '3.7.12'
-BUILD = '97'
+VERSION = '3.7.16'
+BUILD = '101'
 import numpy as np
 from PySide6.QtCore import Qt, QObject, Signal, QRunnable, QThreadPool, QTimer, QEvent
 from PySide6.QtGui import QColor, QBrush, QIcon, QPixmap, QPainter
@@ -25,6 +25,7 @@ import library_paths
 from gui_lifetime import install_gui_garbage_collection
 from recording_flags import RecordingFlags
 from crop_data import CropStore
+from emg_display import UPPER_ENVELOPE_MS
 from channel_roles import ChannelRoleStore, is_plx, role_for
 from neuron_notes import NeuronNotes
 from span_editor import SpanEditor
@@ -526,20 +527,28 @@ class Viewer(QMainWindow):
     def crop_files(self,name):
         return [path for path in self.catalog.get(name,()) if path.suffix.lower() in ('.map','.plx')]
 
-    def open_patient(self,name):
+    def open_patient(self,name, *, crop_destination=None):
         dialog=self.crop_dialog
-        if dialog is not None and dialog.patient!=name and dialog.view is not None and not dialog.save():return
-        if not self.clear():return
+        if crop_destination is None and dialog is not None and dialog.patient!=name and dialog.view is not None and not dialog.save():
+            return False
+        if not self.clear():
+            return False
         self.patient=name;self.title.setText(self.patient_label(name));self.subtitle.setText('Loading original recordings…');self.subtitle.setToolTip('');self.views=[];self.crop_button.show();self.clinical_button.show()
         if self.clinical_dialog and self.clinical_dialog.isVisible():self.clinical_dialog.show_patient(name)
         self.tree.blockSignals(True)
         for i in range(self.tree.topLevelItemCount()):
             item=self.tree.topLevelItem(i);matches=item.data(0,Qt.UserRole)==('patient',name);item.takeChildren();QTreeWidgetItem(item,['Loading…' if matches else '']);item.setExpanded(matches)
         self.tree.blockSignals(False)
-        if dialog is not None:dialog.begin_patient(name)
-        files=self.crop_files(name) if dialog is not None else self.patient_files(name);cache=self.source_cache
-        self.submit('library',lambda:reader.recordings(files,cache),self.list_views)
-    def list_views(self,result):
+        if crop_destination is not None:
+            result, index = crop_destination
+            self.list_views(result, crop_index=index)
+        else:
+            if dialog is not None:dialog.begin_patient(name)
+            files=self.crop_files(name) if dialog is not None else self.patient_files(name);cache=self.source_cache
+            self.submit('library',lambda:reader.recordings(files,cache),self.list_views)
+        return True
+
+    def list_views(self,result, *, crop_index=None):
         crop_views=list(result[0])
         self.views,self.issues=result
         if self.recording_filter_active():self.views=[view for view in self.views if self.flags.identity(view)[0] in self.filtered_records]
@@ -552,10 +561,12 @@ class Viewer(QMainWindow):
             item=QTreeWidgetItem(parent);item.setData(0,Qt.UserRole,('view',i));self.label_recording(item,v);first=first or item
         self.label_patient(parent,self.patient)
         self.tree.blockSignals(False);self.filter()
-        if first:self.tree.setCurrentItem(first)
-        else:self.subtitle.setText('No recordings found.')
+        if first is not None and crop_index is None:
+            self.tree.setCurrentItem(first)
+        elif first is None:
+            self.subtitle.setText('No recordings found.')
         if self.crop_dialog is not None and self.crop_dialog.pending_patient==self.patient:
-            self.crop_dialog.set_patient(self.patient,crop_views)
+            self.crop_dialog.set_patient(self.patient,crop_views,recording_index=crop_index)
     def select_view(self,view):
         self.ensure_plots()
         if not self.clear():return
@@ -717,10 +728,14 @@ class Viewer(QMainWindow):
         elif self.spectrum_dialog is not None:self.load_available_channels();self.update_spectra()
         return True
     def span_range_changed(self):
+        was_good=self.good_saved
+        if self.view is not None:self.restore_good()
         self.apply_crop_view()
         if (self.view is not None and self.crop_dialog is not None and self.crop_dialog.view is not None
                 and self.flags.identity(self.crop_dialog.view)[0]==self.flags.identity(self.view)[0]):
             self.crop_dialog.select_recording(self.crop_dialog.recordings.currentRow())
+        if self.crop_dialog is None and was_good!=self.good_saved and self.recording_filter_active():
+            self.list_patients(self.catalog)
 
     def apply_crop_view(self,force=False):
         if self.view is None:return
@@ -880,12 +895,13 @@ class Viewer(QMainWindow):
         if not self.rating_unlocked:
             self.good_recording.blockSignals(True);self.good_recording.setChecked(self.good_saved);self.good_recording.blockSignals(False)
             return
-        try:self.flags.set_good(self.view,self.patient,good)
+        try:good=self.flags.set_good(self.view,self.patient,good)
         except (OSError,sqlite3.Error,ValueError) as error:
             self.good_recording.blockSignals(True);self.good_recording.setChecked(self.good_saved);self.good_recording.blockSignals(False)
             self.lock_rating()
             QMessageBox.warning(self,'Recording flag not saved',f'Could not save to {self.flags.path}:\n{error}');return
-        self.good_saved=good;self.lock_rating();self.sync_crop_good_recording()
+        self.good_saved=good;self.good_recording.blockSignals(True);self.good_recording.setChecked(good);self.good_recording.blockSignals(False)
+        self.lock_rating();self.sync_crop_good_recording()
         if self.recording_filter_active():self.list_patients(self.catalog)
     def reset_view(self):
         if self.view and self.selected_channels:
@@ -1067,10 +1083,10 @@ class Viewer(QMainWindow):
         if self.feature_dialog:self.feature_dialog.reject();self.feature_dialog=None
     def mark_sorted_good(self,view):
         if self.good_saved:return
-        try:self.flags.set_good(view,self.patient,True)
+        try:good=self.flags.set_good(view,self.patient,True)
         except (OSError,sqlite3.Error,ValueError,TypeError) as error:
             QMessageBox.warning(self,'Could not mark recording good',str(error));return
-        self.good_saved=True;self.good_recording.blockSignals(True);self.good_recording.setChecked(True);self.good_recording.blockSignals(False)
+        self.good_saved=good;self.good_recording.blockSignals(True);self.good_recording.setChecked(good);self.good_recording.blockSignals(False)
         self.sync_crop_good_recording()
     def open_spike_sorting(self):
         from spike_sort_ui import SortDialog
@@ -1249,16 +1265,16 @@ def main():
                         rows=[]
                         for panel in panels:
                             raw=panel.curves;derived=panel.processed_curves
-                            aligned=bool(raw and derived and len(derived)==3*len(raw) and all(
-                                np.array_equal(curve.getOriginalDataset()[0],derived[3*i].getOriginalDataset()[0])
+                            aligned=bool(raw and derived and len(derived)==4*len(raw) and all(
+                                np.array_equal(curve.getOriginalDataset()[0],derived[4*i].getOriginalDataset()[0])
                                 for i,curve in enumerate(raw)))
                             nonnegative=bool(derived and all(np.isfinite(curve.getOriginalDataset()[1]).all() and
-                                (curve.getOriginalDataset()[1]>=0).all() for i,curve in enumerate(derived) if i%3 in (1,2)))
+                                (curve.getOriginalDataset()[1]>=0).all() for i,curve in enumerate(derived) if i%4 in (1,2,3)))
                             rows.append({'channel':panel.channel.name,'sampling_rate':panel.channel.fs,
                                 'overlays':len(derived),'aligned':aligned,'nonnegative_envelope_and_rms':nonnegative,
                                 'warning':panel.load_status.text()})
                         smoke_emg_report={'low_hz':dialog.emg_low.value(),'high_hz':dialog.emg_high.value(),
-                            'rms_window_ms':dialog.emg_rms_window.value(),'rms_source':'hilbert_envelope',
+                            'rms_window_ms':dialog.emg_rms_window.value(),'rms_source':'hilbert_envelope','upper_envelope_window_ms':UPPER_ENVELOPE_MS,
                             'center_raw':dialog.emg_center_raw.isChecked(),'channels':rows}
                         if not all(row['aligned'] and row['nonnegative_envelope_and_rms'] for row in rows):
                             w.error=f'EMG processing verification failed: {smoke_emg_report}'

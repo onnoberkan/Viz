@@ -334,6 +334,7 @@ class CropStore:
                     views,_=reader.recordings([path],source_cache)
                     view=views[0] if views else None
                     if view is not None:
+                        if entry['good_recording']:entry['good_recording']=self.flags.is_good(view)
                         whole=entry['crop']['mode']=='whole_recording'
                         use_span=entry['crop']['mode']=='span'
                         if use_span:

@@ -21,6 +21,7 @@ from alpha_viewer import Viewer
 from crop_data import CropReview,CropStore
 from neuron_notes import NeuronNotes
 from recording_flags import RecordingFlags
+from recording_spans import RecordingSpan, SpanStore
 from review_sharing import trusted_database
 
 
@@ -106,6 +107,43 @@ class CropNavigationTests(unittest.TestCase):
         self.assertEqual(self.warnings,[])
         self.assertFalse(any(path.suffix.lower()=='.mpx' for path in self.indexed))
 
+    def test_not_good_label_is_red_and_follows_both_rating_controls(self):
+        d=self.dialog;self.assertFalse(d.good_saved)
+        self.assertFalse(d.recording_status.isHidden())
+        self.assertIn('Not a good recording',d.recording_status.text())
+        self.assertIn('#C62828',d.recording_status.styleSheet())
+        d.good_recording.setChecked(True)
+        self.assertTrue(self.flags.is_good(d.view));self.assertTrue(d.recording_status.isHidden())
+        self.assertTrue(self.viewer.good_recording.isChecked())
+        self.viewer.toggle_rating_lock();self.viewer.good_recording.setChecked(False)
+        self.assertFalse(d.recording_status.isHidden());self.assertFalse(d.good_recording.isChecked())
+        self.viewer.toggle_rating_lock();self.viewer.good_recording.setChecked(True)
+        self.assertTrue(d.recording_status.isHidden());self.assertTrue(d.good_recording.isChecked())
+        d.next_recording();self.complete('crop_emg')
+        self.assertFalse(d.recording_status.isHidden())
+        d.select_recording(0);self.complete('crop_emg')
+        self.assertTrue(d.recording_status.isHidden());self.assert_stable()
+
+    def test_short_span_clears_good_and_updates_open_windows(self):
+        from recording_spans import RecordingSpan
+        d=self.dialog;d.good_recording.setChecked(True)
+        original=CropStore(self.flags).load(d.view).tremors
+        editor=self.viewer.span_editor;editor.bind(self.flags,d.view)
+        editor.toggle_lock();editor.span=RecordingSpan(2.,11.999);editor.save()
+        self.assertFalse(self.flags.is_good(d.view));self.assertFalse(self.viewer.good_recording.isChecked())
+        self.assertFalse(d.good_recording.isChecked());self.assertFalse(d.recording_status.isHidden())
+        self.assertTrue(d.good_filter_changed)
+        self.assertEqual(CropStore(self.flags).load(d.view).tremors,original)
+        d.good_recording.setChecked(True)
+        self.assertFalse(d.good_recording.isChecked());self.assertFalse(self.viewer.good_recording.isChecked())
+        self.assertIn('below 10.0 s',d.message.text())
+        self.viewer.toggle_rating_lock();self.viewer.good_recording.setChecked(True)
+        self.assertFalse(self.viewer.good_recording.isChecked());self.assertFalse(d.recording_status.isHidden())
+        editor.span=RecordingSpan(2.,12.);editor.save()
+        d.good_recording.setChecked(True)
+        self.assertTrue(self.flags.is_good(d.view));self.assertTrue(d.recording_status.isHidden())
+        self.assert_stable()
+
     def test_legacy_sustained_spans_share_voluntary_display_and_palette(self):
         intervals=[[1.,3.,'voluntary'],[5.,8.,'sustained']]
         with self.flags.connect() as connection:
@@ -152,6 +190,82 @@ class CropNavigationTests(unittest.TestCase):
         for identity,marks in self.mpx_before.items():
             value=self.flags.connect().execute('SELECT tremors FROM crop_reviews WHERE recording_id=?',(identity,)).fetchone()[0]
             self.assertEqual(json.loads(value),marks)
+
+    def test_next_recording_skips_short_span_and_admits_exactly_ten_seconds(self):
+        dialog = self.dialog
+        skipped = dialog.views[1]
+        later = next(view for view in self.by_path.values() if view.label == 'last.PLX')
+        # The skipped recording is long overall and remains available in the list.
+        SpanStore(self.flags).save(skipped, RecordingSpan(2., 11.999))
+        SpanStore(self.flags).save(later, RecordingSpan(3., 13.))
+        dialog.next_recording_button.click()
+        self.complete('library')
+        self.complete('crop_emg')
+        self.assertIs(self.viewer.view, later)
+        self.assertIs(dialog.view, later)
+        self.assert_stable()
+
+    def test_next_patient_skips_short_recordings_and_entire_patients(self):
+        dialog = self.dialog
+        short = next(view for view in self.by_path.values() if view.label == 'last.PLX')
+        short.duration = 9.999  # No saved span, so the full duration determines eligibility.
+        later_path = next(path for path in self.by_path if path.name == 'hidden.map')
+        target = self.by_path[later_path]
+        self.catalog['UCSF_005'] = [later_path]
+        self.viewer.list_patients(self.catalog)
+        self.viewer.open_patient('UCSF_001')
+        self.complete('library')
+        self.complete('crop_emg')
+        current = dialog.view
+        dialog.next_patient_button.click()
+        self.complete('library')
+        self.assertEqual(dialog.pending_patient, 'UCSF_005')
+        self.assertIs(dialog.view, current)
+        self.assertIs(self.viewer.view, current)
+        self.complete('library')
+        self.complete('crop_emg')
+        self.assertEqual(dialog.patient, 'UCSF_005')
+        self.assertIs(dialog.view, target)
+        self.assert_stable()
+
+    def test_next_patient_chooses_first_long_recording_and_keeps_manual_access(self):
+        first = next(path for path in self.by_path if path.name == 'last.PLX')
+        skipped = self.by_path[first]
+        eligible_path = first.with_name('next.plx')
+        eligible = SimpleNamespace(**vars(skipped))
+        eligible.label = eligible_path.name
+        eligible.sources = [SimpleNamespace(path=eligible_path, size=0, mtime_ns=1, ctime_ns=1)]
+        self.by_path[eligible_path] = eligible
+        self.catalog['UCSF_003'].append(eligible_path)
+        SpanStore(self.flags).save(skipped, RecordingSpan(2., 10.))
+        with patch.object(self.viewer, 'select_view', wraps=self.viewer.select_view) as select:
+            self.dialog.next_patient_button.click()
+            self.complete('library')
+            self.complete('crop_emg')
+            select.assert_called_once_with(eligible)
+        self.assertEqual(self.dialog.recordings.currentRow(), 1)
+        self.dialog.recordings.setCurrentRow(0)
+        self.complete('crop_emg')
+        self.assertIs(self.dialog.view, skipped)
+        self.assert_stable()
+
+    def test_no_later_eligible_recording_keeps_current_recording(self):
+        dialog = self.dialog
+        original = dialog.view
+        marks = CropStore(self.flags).load(original).tremors
+        spans = SpanStore(self.flags)
+        spans.save(dialog.views[1], RecordingSpan(0., 9.))
+        last = next(view for view in self.by_path.values() if view.label == 'last.PLX')
+        spans.save(last, RecordingSpan(0., 9.))
+        dialog.next_recording_button.click()
+        self.complete('library')
+        self.complete('crop_emg')
+        self.assertIsNone(dialog.pending_patient)
+        self.assertIs(dialog.view, original)
+        self.assertIs(self.viewer.view, original)
+        self.assertIn('No later recording', dialog.message.text())
+        self.assertEqual(CropStore(self.flags).load(original).tremors, marks)
+        self.assert_stable()
 
     def test_next_patient_reuses_dialog_and_skips_mpx_only_patient(self):
         self.dialog.next_patient_button.click();self.assert_stable()
@@ -211,7 +325,7 @@ class CropNavigationTests(unittest.TestCase):
         self.assertTrue(all(panel.curves for panel in panels))
         self.finish_processing()
         for index,panel in enumerate(panels):
-            self.assertEqual(len(panel.processed_curves),3)
+            self.assertEqual(len(panel.processed_curves),4)
             np.testing.assert_array_equal(panel.raw_pieces[0]['y'],original[index])
             np.testing.assert_allclose(panel.curves[0].getOriginalDataset()[1],original[index]-original[index].mean())
             np.testing.assert_allclose(panel.plot.getViewBox().viewRange()[0],[3,7])
@@ -243,7 +357,7 @@ class CropNavigationTests(unittest.TestCase):
         original=[curve.getOriginalDataset()[1].copy() for curve in curves]
         jobs=list(self.jobs);revision=self.dialog.emg_revision;changes=self.flags.connect().total_changes
         marks=CropStore(self.flags).load(self.dialog.view).tremors
-        for mask in range(16):
+        for mask in range(1<<len(self.dialog.emg_trace_checks)):
             expected={name:bool(mask & (1<<i)) for i,name in enumerate(self.dialog.emg_trace_checks)}
             for name,check in self.dialog.emg_trace_checks.items():check.setChecked(expected[name])
             for panel in panels:
@@ -434,6 +548,37 @@ class CropNavigationTests(unittest.TestCase):
         self.assertEqual(CropStore(self.flags).load(d.view).tremors,marks)
         self.assertEqual(self.flags.connect().total_changes,changes)
 
+    def test_upper_envelope_is_between_rms_and_power_and_never_changes_their_values(self):
+        from emg_processing import process_emg,trim_processed
+        d=self.dialog;check=d.emg_trace_checks['upper_envelope']
+        layout=d.emg_filter_legend.layout()
+        self.assertEqual(layout.indexOf(check),layout.indexOf(d.emg_trace_checks['rms'])+1)
+        self.assertEqual(layout.indexOf(d.emg_power),layout.indexOf(check)+1)
+        self.assertFalse(check.isChecked());self.assertFalse(check.isEnabled())
+        d.emg_high.setValue(200);d.emg_filter.setChecked(True);d.emg_power.setChecked(True);self.finish_power()
+        panel=next(iter(d.emg_panels.values()))
+        curves={c.emg_trace_kind:c for c in panel.processed_curves}
+        self.assertFalse(curves['upper_envelope'].isVisible())
+        baseline,_=process_emg(self.modulated_emg(self.channel,0,20),self.channel.fs,1,200,100,include_power=True)
+        for name in ('rms','envelope'):
+            np.testing.assert_array_equal(curves[name].getOriginalDataset()[1],baseline[0][name])
+        np.testing.assert_array_equal(panel.power_curves[0].getOriginalDataset()[1],baseline[0]['power'])
+        original=[c.getOriginalDataset()[1].copy() for c in (*panel.processed_curves,*panel.power_curves)]
+        jobs=list(self.jobs);revision=d.emg_revision;changes=self.flags.connect().total_changes
+        marks=CropStore(self.flags).load(d.view).tremors
+        for state in (True,False,True):
+            check.setChecked(state);self.assertEqual(curves['upper_envelope'].isVisible(),state)
+        self.assertEqual(jobs,self.jobs);self.assertEqual(revision,d.emg_revision)
+        self.assertFalse(d.emg_filter_timer.isActive())
+        for curve,values in zip((*panel.processed_curves,*panel.power_curves),original):
+            np.testing.assert_array_equal(curve.getOriginalDataset()[1],values)
+        self.assertEqual(self.flags.connect().total_changes,changes)
+        self.assertEqual(CropStore(self.flags).load(d.view).tremors,marks)
+        d.next_recording_button.click();self.complete('crop_emg')
+        self.assertTrue(check.isChecked());self.finish_power()
+        upper=[c for p in d.emg_panels.values() for c in p.processed_curves if c.emg_trace_kind=='upper_envelope']
+        self.assertTrue(upper);self.assertTrue(all(c.isVisible() for c in upper))
+
     def test_absolute_power_quadruples_when_emg_amplitude_doubles(self):
         d=self.dialog;d.emg_high.setValue(200);d.emg_filter.setChecked(True);d.emg_power.setChecked(True)
         self.finish_power();panel=next(iter(d.emg_panels.values()))
@@ -460,9 +605,9 @@ class CropNavigationTests(unittest.TestCase):
         d.emg_power_low.setValue(20);self.finish_power()
         panel=next(iter(d.emg_panels.values()))
         self.assertIn('0 ≤ low < high',d.emg_filter_status.text())
-        self.assertEqual(len(panel.processed_curves),3);self.assertFalse(panel.power_curves)
+        self.assertEqual(len(panel.processed_curves),4);self.assertFalse(panel.power_curves)
         d.emg_power_low.setValue(1);d.emg_power_high.setValue(600);self.finish_power()
-        self.assertEqual(len(panel.processed_curves),3)
+        self.assertEqual(len(panel.processed_curves),4)
         self.assertIn('at most 500 Hz',panel.load_status.text())
         self.assertTrue(all(np.isnan(c.getOriginalDataset()[1]).all() for c in panel.power_curves))
         d.emg_power_high.setValue(8);self.finish_power()

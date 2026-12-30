@@ -6,6 +6,9 @@ import sqlite3
 import library_paths
 
 
+MIN_GOOD_SPAN_SECONDS = 10.0
+
+
 class RecordingFlags:
     def __init__(self, root):
         root = Path(root).resolve()
@@ -56,6 +59,7 @@ class RecordingFlags:
                     origin TEXT NOT NULL DEFAULT 'app'
                 )''')
                 self.backfill_rejected_flags(connection)
+                self.unmark_short_spans(connection)
                 connection.commit()
             except sqlite3.Error:
                 connection.close()
@@ -86,12 +90,37 @@ class RecordingFlags:
                 WHERE good=1 AND recording_id IN ('''+rejected+')')
             connection.execute('INSERT INTO recording_flag_migrations (name) VALUES (?)',(marker,))
 
+    @staticmethod
+    def unmark_short_spans(connection):
+        """Enforce saved sorting spans, including recordings never opened this session.
+
+        Caller owns the transaction, so span edits and flag history commit together.
+        """
+        if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recording_spans'").fetchone():return
+        short = 'SELECT recording_id FROM recording_spans WHERE end_seconds-start_seconds < ?'
+        connection.execute('''INSERT INTO recording_flag_history
+            (recording_id,patient,recording,old_good,new_good,origin)
+            SELECT recording_id,patient,recording,good,0,'span_below_10_seconds'
+            FROM recording_flags WHERE good=1 AND recording_id IN ('''+short+')', (MIN_GOOD_SPAN_SECONDS,))
+        connection.execute('''UPDATE recording_flags SET good=0,updated_at=CURRENT_TIMESTAMP
+            WHERE good=1 AND recording_id IN ('''+short+')', (MIN_GOOD_SPAN_SECONDS,))
+
+    def has_good_span(self, view):
+        from recording_spans import SpanStore
+        span = SpanStore(self).load(view)
+        return span is not None and span.end-span.start >= MIN_GOOD_SPAN_SECONDS
+
     def is_good(self, view):
         if self.connection is None and not self.path.exists():
             return False
         key, _ = self.identity(view)
         row = self.connect().execute('SELECT good FROM recording_flags WHERE recording_id=?', (key,)).fetchone()
-        return bool(row[0]) if row else False
+        good = bool(row[0]) if row else False
+        # Without an explicit span, the whole recording is the sorting span.
+        if good and not self.has_good_span(view):
+            self.set_good(view, '', False, origin='span_below_10_seconds', preserve_identity=True)
+            return False
+        return good
 
     def good_recordings(self):
         if self.connection is None and not self.path.exists():
@@ -120,11 +149,15 @@ class RecordingFlags:
                 recordings[key] = frozenset(json.loads(sources))
         return recordings
 
-    def set_good(self, view, patient, good):
+    def set_good(self, view, patient, good, *, origin='app', preserve_identity=False):
+        if good and not self.has_good_span(view):
+            good=False;origin='span_below_10_seconds'
         key, sources = self.identity(view)
         connection = self.connect()
         with connection:
             previous = connection.execute('SELECT good FROM recording_flags WHERE recording_id=?', (key,)).fetchone()
+            if preserve_identity:
+                patient = connection.execute('SELECT patient FROM recording_flags WHERE recording_id=?', (key,)).fetchone()[0]
             connection.execute('''INSERT INTO recording_flags (recording_id, patient, recording, source_files, good)
                 VALUES (?, ?, ?, ?, ?) ON CONFLICT(recording_id) DO UPDATE SET
                 patient=excluded.patient, recording=excluded.recording, source_files=excluded.source_files,
@@ -132,8 +165,9 @@ class RecordingFlags:
                 (key, patient or '', view.label, sources, int(good)))
             if previous is None or previous[0] != int(good):
                 connection.execute('''INSERT INTO recording_flag_history
-                    (recording_id,patient,recording,old_good,new_good) VALUES (?,?,?,?,?)''',
-                    (key, patient or '', view.label, previous[0] if previous else None, int(good)))
+                    (recording_id,patient,recording,old_good,new_good,origin) VALUES (?,?,?,?,?,?)''',
+                    (key, patient or '', view.label, previous[0] if previous else None, int(good), origin))
+        return bool(good)
 
     @staticmethod
     def channel_selector(key):

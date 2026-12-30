@@ -13,12 +13,14 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QFil
 import alpha_reader as reader
 from crop_data import CropStore, SPAN_TYPES, use_selected_cluster, canonical_span_type
 from channel_roles import ChannelRoleStore, role_for
+from recording_flags import MIN_GOOD_SPAN_SECONDS
 from recording_spans import SpanStore
 from spike_sort_ui import SpikeOverlay
 from spike_sorting import SpikeSortStore, channel_identity
 from unit_acceptance import UnitAcceptanceStore
 from emg_processing import validate_settings, context_seconds, process_emg, trim_pieces, trim_processed
 from emg_power import validate_power_band
+from emg_display import upper_envelope_display, UPPER_ENVELOPE_MS
 
 
 def titled(name,detail):
@@ -205,10 +207,10 @@ class EmgPanel(TracePanel):
 
     def set_processing(self,pieces,warnings=(),power_band=(1.,10.)):
         self.clear_processing()
-        colors={'bandpass':'#2878B5','envelope':'#9467BD','rms':'#D55E00'}
+        colors={'bandpass':'#2878B5','envelope':'#9467BD','rms':'#D55E00','upper_envelope':'#D62728'}
         for piece in pieces:
             for name,color in colors.items():
-                curve=self.plot.plot(piece['x'],piece[name],pen=pg.mkPen(color,width=2 if name=='rms' else 1.2))
+                curve=self.plot.plot(piece['x'],piece[name],pen=pg.mkPen(color,width=2 if name in ('rms','upper_envelope') else 1.2))
                 curve.emg_trace_kind=name
                 curve.setZValue(2 if name=='rms' else 1);self.processed_curves.append(curve)
             if 'power' in piece:
@@ -410,9 +412,11 @@ class CropDialog(QDialog):
         left=QWidget();ll=QVBoxLayout(left);ll.addWidget(QLabel('Recordings'))
         self.recordings=QListWidget();ll.addWidget(self.recordings,1);split.addWidget(left)
         right=QWidget();self.review_page=right;rl=QVBoxLayout(right);split.addWidget(right);split.setSizes([235,945])
-        crop_row=QHBoxLayout();self.heading=QLabel();self.heading.setObjectName('heading');crop_row.addWidget(self.heading,1)
+        crop_row=QHBoxLayout();self.heading=QLabel();self.heading.setObjectName('heading');crop_row.addWidget(self.heading)
+        self.recording_status=QLabel('Not a good recording');self.recording_status.setStyleSheet('color:#C62828;font-weight:bold;')
+        self.recording_status.hide();crop_row.addWidget(self.recording_status,1)
         self.good_recording=QCheckBox('Good recording');self.good_recording.setEnabled(False)
-        self.good_recording.setToolTip('Mark the selected recording as good. Changes save automatically.')
+        self.good_recording.setToolTip('Mark the selected recording as good. Spans below 10.0 s cannot be marked good. Changes save automatically.')
         self.good_recording.toggled.connect(self.mark_good_recording);crop_row.addWidget(self.good_recording)
         self.lock_button=QPushButton();self.lock_button.clicked.connect(lambda:self.set_locked(not self.locked));crop_row.addWidget(self.lock_button)
         self.lock_button.setToolTip('Unlock to change the EMG spans, the good ECoG channels or the spike channel. Everything locks again when you switch recordings.')
@@ -467,11 +471,14 @@ class CropDialog(QDialog):
         trace_row.setContentsMargins(0,0,0,0);trace_row.addWidget(QLabel('Show:'))
         self.emg_trace_checks={}
         for name,label,color in (('raw','Raw EMG','#777D87'),('bandpass','Bandpassed','#2878B5'),
-                                 ('envelope','Hilbert envelope','#9467BD'),('rms','RMS','#D55E00')):
-            check=QCheckBox(label);check.setChecked(True);check.setEnabled(name=='raw')
+                                 ('envelope','Hilbert envelope','#9467BD'),('rms','RMS','#D55E00'),
+                                 ('upper_envelope','Upper envelope','#D62728')):
+            check=QCheckBox(label);check.setChecked(name!='upper_envelope');check.setEnabled(name=='raw')
             check.setStyleSheet(f'QCheckBox:enabled {{ color: {color}; }}')
             check.setToolTip('Show or hide this trace on every EMG channel. Visibility does not change processing or saved markings.' +
                              (' Enable Filter EMG to calculate this trace.' if name!='raw' else ''))
+            if name=='upper_envelope':
+                check.setToolTip(f'Smooth upper outline of the Hilbert amplitude: {UPPER_ENVELOPE_MS:g} ms centered local peaks followed by Gaussian smoothing. Display only; RMS and Power use their original inputs. Enable Filter EMG first.')
             self.emg_trace_checks[name]=check;trace_row.addWidget(check)
             check.toggled.connect(self.refresh_emg_visibility)
         self.emg_power=QCheckBox('Power');self.emg_power.setEnabled(False)
@@ -529,17 +536,26 @@ class CropDialog(QDialog):
         self.recordings.setEnabled(False);self.review_page.setEnabled(False)
         self.message.setText(f'Loading {name}…')
 
-    def patient_load_failed(self,error):
-        # The old review is still visible. Restore its main-window selection too.
-        self.pending_patient=None
-        self.recordings.setEnabled(True);self.review_page.setEnabled(True)
-        self.viewer.patient=self.patient
-        self.viewer.list_views((list(self.views),[]))
-        if self.view is not None:
-            self.viewer.show_crop_recording(self.view);self.load_emg()
-        self.update_navigation();self.message.setText(f'Could not open the next patient: {error}')
+    def resume_navigation(self, message):
+        self.pending_patient = None
+        self.recordings.setEnabled(True)
+        self.review_page.setEnabled(True)
+        if self.view is not None and not self.traces_ready:
+            self.load_emg()
+        self.update_navigation()
+        self.message.setText(message)
 
-    def set_patient(self,name,views,follow_active=False):
+    def patient_load_failed(self,error):
+        # Manual patient changes can move the main window before the headers load.
+        if self.viewer.patient != self.patient:
+            self.pending_patient = None
+            self.viewer.patient = self.patient
+            self.viewer.list_views((list(self.views), []))
+            if self.view is not None:
+                self.viewer.show_crop_recording(self.view)
+        self.resume_navigation(f'Could not open the next patient: {error}')
+
+    def set_patient(self,name,views,follow_active=False, *, recording_index=None):
         updates=self.updatesEnabled();self.setUpdatesEnabled(False)
         try:
             self.emg_revision+=1;self.pending_patient=None
@@ -555,11 +571,12 @@ class CropDialog(QDialog):
             if self.views:
                 active=(self.flags.identity(self.viewer.view)[0]
                         if follow_active and self.viewer.view is not None else None)
-                index=next((i for i,view in enumerate(self.views) if self.flags.identity(view)[0]==active),0)
-                self.recordings.setCurrentRow(index)
+                if recording_index is None:
+                    recording_index = next((i for i,view in enumerate(self.views) if self.flags.identity(view)[0]==active),0)
+                self.recordings.setCurrentRow(recording_index)
             else:
                 self.channels=[];self.sorted={};self.emg_panels={};self.selected=None;self.history=[]
-                self.good_recording.setEnabled(False);self.spike_channel.clear();self.ecog.clear()
+                self.good_recording.setEnabled(False);self.recording_status.hide();self.spike_channel.clear();self.ecog.clear()
                 self.heading.setText(name);self.crop_status.setText('No MAP or PLX recordings for this patient. MPX recordings are skipped.')
                 self.neuron.set_channel(None,None,'needs review');self.neuron.plot.clear();self.neuron.curves=[]
                 self.neuron.load_status.hide()
@@ -574,36 +591,81 @@ class CropDialog(QDialog):
         finally:self.setUpdatesEnabled(updates)
 
     def update_navigation(self):
-        following=self.next_patient_name()
-        ready=self.pending_patient is None
-        self.next_patient_button.setEnabled(ready and following is not None)
-        self.next_patient_button.setToolTip(f'Continue in this window with {following}.' if following else 'No later patient with MAP or PLX recordings in the current patient list.')
-        index=self.recordings.currentRow()+1
-        available=index<len(self.views)
-        self.next_recording_button.setEnabled(ready and (available or following is not None))
-        self.next_recording_button.setToolTip(f'Open {self.views[index].label} in this window.' if available else
-            f'Continue with the first recording of {following}.' if following else 'No later MAP or PLX recording in the current patient list.')
+        ready = self.pending_patient is None
+        following = bool(self.later_patients())
+        more_recordings = self.recordings.currentRow() + 1 < len(self.views)
+        self.next_patient_button.setEnabled(ready and following)
+        self.next_patient_button.setToolTip('Open the first recording with a span of at least 10 s in a later patient.')
+        self.next_recording_button.setEnabled(ready and (more_recordings or following))
+        self.next_recording_button.setToolTip('Open the next recording with a span of at least 10 s.')
+
+    def next_eligible_index(self, views, start=0):
+        for index in range(start, len(views)):
+            view = views[index]
+            if view.duration >= MIN_GOOD_SPAN_SECONDS and self.flags.has_good_span(view):
+                return index
+        return None
 
     def next_recording(self):
-        if self.pending_patient is not None:return
-        index=self.recordings.currentRow()+1
-        if index<len(self.views):self.recordings.setCurrentRow(index)
-        else:self.next_patient()
+        if self.pending_patient is not None:
+            return
+        try:
+            index = self.next_eligible_index(self.views, self.recordings.currentRow() + 1)
+        except (OSError, sqlite3.Error, ValueError, TypeError) as error:
+            self.message.setText(f'Could not check recording spans: {error}')
+            return
+        if index is not None:
+            self.recordings.setCurrentRow(index)
+        else:
+            self.next_patient()
 
-    def next_patient_name(self):
+    def later_patients(self):
         patients=[]
         tree=self.viewer.tree
         for index in range(tree.topLevelItemCount()):
             item=tree.topLevelItem(index);data=item.data(0,Qt.UserRole)
             if not item.isHidden() and data and data[0]=='patient':patients.append(data[1])
-        if self.patient not in patients:return None
-        index=patients.index(self.patient)+1
-        return next((name for name in patients[index:] if self.viewer.crop_files(name)),None)
+        if self.patient not in patients:
+            return []
+        index = patients.index(self.patient) + 1
+        return [name for name in patients[index:] if self.viewer.crop_files(name)]
 
     def next_patient(self):
-        if self.pending_patient is not None:return
-        name=self.next_patient_name()
-        if name is not None:self.viewer.open_patient(name)
+        if self.pending_patient is not None:
+            return
+        patients = self.later_patients()
+        if not patients:
+            self.message.setText('No later recording has a span of at least 10 s.')
+            return
+        if self.view is not None and not self.save():
+            return
+        if not self.viewer.save_neuron_note():
+            return
+        self.scan_later_patients(iter(patients))
+
+    def scan_later_patients(self, patients):
+        name = next(patients, None)
+        if name is None:
+            self.resume_navigation('No later recording has a span of at least 10 s.')
+            return
+        self.begin_patient(name)
+        paths = self.viewer.crop_files(name)
+        cache = self.viewer.source_cache
+
+        def loaded(result):
+            if self.viewer.crop_dialog is not self or self.pending_patient != name:
+                return
+            try:
+                index = self.next_eligible_index(result[0])
+            except (OSError, sqlite3.Error, ValueError, TypeError) as error:
+                self.patient_load_failed(error)
+                return
+            if index is None:
+                self.scan_later_patients(patients)
+            elif not self.viewer.open_patient(name, crop_destination=(result, index)):
+                self.resume_navigation('Could not leave the current recording.')
+
+        self.viewer.submit('library', lambda: reader.recordings(paths, cache), loaded)
 
     def save(self):
         if self.view is None:return False
@@ -617,12 +679,15 @@ class CropDialog(QDialog):
 
     def sync_good_recording(self, view, good):
         if self.view is None or self.flags.identity(self.view)[0]!=self.flags.identity(view)[0]:return
+        if self.good_saved != bool(good):self.good_filter_changed=True
         self.good_saved=bool(good)
         self.good_recording.blockSignals(True);self.good_recording.setChecked(self.good_saved);self.good_recording.blockSignals(False)
+        self.recording_status.setVisible(not self.good_saved)
 
     def mark_good_recording(self, good):
         if self.view is None:return
-        try:self.flags.set_good(self.view,self.patient,good)
+        requested_good=good
+        try:good=self.flags.set_good(self.view,self.patient,good)
         except (OSError,sqlite3.Error,ValueError,TypeError) as error:
             self.sync_good_recording(self.view,self.good_saved)
             QMessageBox.warning(self,'Recording flag not saved',str(error));return
@@ -631,7 +696,8 @@ class CropDialog(QDialog):
             self.viewer.good_saved=bool(good)
             self.viewer.good_recording.blockSignals(True);self.viewer.good_recording.setChecked(bool(good));self.viewer.good_recording.blockSignals(False)
             self.viewer.lock_rating()
-        self.message.setText('Recording marked good and saved.' if good else 'Good recording mark removed and saved.')
+        self.message.setText('Span is below 10.0 s; this recording cannot be marked good.' if requested_good and not good else
+                             'Recording marked good and saved.' if good else 'Good recording mark removed and saved.')
 
     def select_recording(self,index):
         if self.changing_recording or self.pending_patient is not None or not 0<=index<len(self.views):return
@@ -957,6 +1023,7 @@ class CropDialog(QDialog):
                     if settings and is_emg:
                         try:
                             processed,warnings=process_emg(pieces,channel.fs,*settings,cancelled=cancelled,include_power=power_requested,power_band=power_band)
+                            processed=upper_envelope_display(processed,channel.fs)
                             processed=trim_processed(processed,start,end)
                         except InterruptedError:raise
                         except ValueError as error:warnings=[str(error)]
