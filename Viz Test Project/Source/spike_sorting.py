@@ -9,6 +9,8 @@ import numpy as np
 from alpha_reader import same_file
 from recording_spans import RecordingSpan
 
+COMPACT_EVENT_FIELDS = frozenset(('labels', 'run_indices', 'sample_indices'))
+
 DEFAULTS = dict(algorithm='pca-kmeans-v1', filter_hz=[300.,3000.], filter_order=3,
                 filtering=False,
                 threshold_sd=2., refractory_ms=2., before_ms=.5, after_ms=1.,
@@ -82,11 +84,117 @@ def span_pieces(pieces, span):
         if b>a:yield dict(x=x[a:b],y=piece['y'][a:b],run_index=run_index,run_origin=float(x[0]))
 
 
+def waveform_offsets(fs, parameters):
+    before = max(1, round(parameters.get('before_ms', .5) * fs / 1000))
+    after = max(1, round(parameters.get('after_ms', 1.) * fs / 1000))
+    return np.arange(-before, after + 1)
+
+
+def sorting_pieces(pieces, span, fs, parameters):
+    """Read the same filtered span used when detecting the original spikes."""
+    filtering = parameters.get('filtering', False)
+    minimum = 1
+    if filtering:
+        from scipy.signal import butter, sosfiltfilt
+        sos = butter(parameters.get('filter_order', 3), parameters.get('filter_hz', [300., 3000.]),
+                     btype='bandpass', fs=fs, output='sos')
+        minimum = 3 * (2 * len(sos) + 1) + 1
+    for piece in span_pieces(pieces, span):
+        if len(piece['y']) < minimum:
+            continue
+        if filtering:
+            piece = {**piece, 'y': sosfiltfilt(sos, np.asarray(piece['y'], dtype=np.float64))}
+        yield piece
+
+
+def pca_coordinates(waveforms, fit_indices):
+    from sklearn.decomposition import PCA
+
+    centered = waveforms - waveforms.mean(axis=1, keepdims=True)
+    if len(waveforms) < 3 or not np.any(np.ptp(centered, axis=0) > 0):
+        return None
+    pca = PCA(n_components=2, svd_solver='full')
+    pca.fit(centered[fit_indices])
+    return pca.transform(centered)
+
+
+def sample_times(run_indices, sample_indices, fs, parameters):
+    """Convert saved native sample locations into the recording's time axis."""
+    runs = parameters.get('runs')
+    if (not isinstance(runs, list) or not math.isfinite(fs) or fs <= 0
+            or run_indices.ndim != 1 or sample_indices.shape != run_indices.shape
+            or run_indices.dtype.kind not in 'iu' or sample_indices.dtype.kind not in 'iu'
+            or np.any(run_indices < 0) or np.any(run_indices >= len(runs))
+            or np.any(sample_indices < 0)):
+        raise ValueError('Invalid saved spike sample locations or run metadata.')
+    times = np.empty(len(run_indices), dtype=np.float64)
+    for index in np.unique(run_indices):
+        run = runs[index]
+        start, count = run.get('start_seconds'), run.get('sample_count')
+        mask = run_indices == index
+        if (not isinstance(start, (int, float)) or not math.isfinite(start)
+                or type(count) is not int or np.any(sample_indices[mask] >= count)):
+            raise ValueError('Saved spikes do not match their recording run.')
+        times[mask] = start + sample_indices[mask] / fs
+    return times
+
+
+def compact_sort_events(events, fs, span, selected, parameters, *, require_compact=False):
+    """Validate a saved sort and keep only the arrays needed to reproduce it."""
+    try:
+        with np.load(io.BytesIO(events), allow_pickle=False) as archive:
+            compact = set(archive.files) == COMPACT_EVENT_FIELDS
+            if require_compact and not compact:
+                raise ValueError('A compact review must contain only spike locations and labels.')
+            arrays = {field: archive[field] for field in sorted(COMPACT_EVENT_FIELDS)}
+            times = sample_times(arrays['run_indices'], arrays['sample_indices'], fs, parameters)
+            SpikeSortStore.validate(times, arrays['labels'], selected, span)
+            if not compact:
+                original = archive['times']
+                if original.shape != times.shape or not np.allclose(original, times, rtol=0, atol=1e-9):
+                    raise ValueError('Saved spike timestamps do not match the native sample locations.')
+    except (AttributeError, KeyError, TypeError, EOFError, zipfile.BadZipFile) as error:
+        raise ValueError('Saved spike sorting is missing valid native sample data.') from error
+    if compact:
+        return events
+    payload = io.BytesIO()
+    np.savez_compressed(payload, **arrays)
+    return payload.getvalue()
+
+
+def rebuild_sort_preview(pieces, fs, parameters, times, run_indices, sample_indices):
+    """Recreate display arrays at saved peak samples without detecting or classifying spikes."""
+    from threadpoolctl import threadpool_limits
+
+    offsets = waveform_offsets(fs, parameters)
+    waveforms = np.empty((len(times), len(offsets)), dtype=np.float64)
+    matched = 0
+    for piece in pieces:
+        mask = run_indices == piece['run_index']
+        if not mask.any():
+            continue
+        crop_offset = round((piece['x'][0] - piece['run_origin']) * fs)
+        peaks = sample_indices[mask].astype(np.int64) - crop_offset
+        if (np.any(peaks + offsets[0] < 0) or np.any(peaks + offsets[-1] >= len(piece['y']))
+                or not np.allclose(piece['x'][peaks], times[mask], rtol=0, atol=.25 / fs)):
+            raise ValueError('Saved spike locations do not line up with the recording preview.')
+        waveforms[mask] = piece['y'][peaks[:, None] + offsets]
+        matched += len(peaks)
+    if matched != len(times):
+        raise ValueError('A recording run needed for this saved sort is missing.')
+    rng = np.random.default_rng(parameters.get('random_seed', 0))
+    fit_indices = np.sort(rng.choice(len(times), min(10000, len(times)), replace=False))
+    with threadpool_limits(limits=1):
+        features = pca_coordinates(waveforms, fit_indices)
+    if features is None:
+        features = np.zeros((len(times), 2))
+    return waveforms, features
+
+
 def sort_channel(pieces, fs, span, cancelled=lambda:False, filtering=False, threshold_sd=2.):
     from scipy import __version__ as scipy_version
     from sklearn import __version__ as sklearn_version
     from scipy.signal import butter, sosfiltfilt, find_peaks
-    from sklearn.decomposition import PCA
     from sklearn.cluster import KMeans
     from sklearn.metrics import silhouette_score
     from threadpoolctl import threadpool_limits
@@ -133,12 +241,14 @@ def sort_channel(pieces, fs, span, cancelled=lambda:False, filtering=False, thre
     parameters['runs']=[dict(start_seconds=float(p['x'][0]) if len(p['x']) else None,sample_count=len(p['x']),
                             source_start_ticks=int(p['part'].run.ticks) if 'part' in p else None) for p in pieces]
     if not len(times):return SortResult(times,np.empty(0,dtype=np.int32),np.empty((0,2)),waveforms,preview,fs,0,parameters,run_indices,sample_indices)
-    check();centered=waveforms-waveforms.mean(axis=1,keepdims=True)
-    features=np.zeros((len(times),2));labels=np.zeros(len(times),dtype=np.int32)
+    check()
+    labels=np.zeros(len(times),dtype=np.int32)
     rng=np.random.default_rng(0);fit_indices=np.sort(rng.choice(len(times),min(10000,len(times)),replace=False))
     with threadpool_limits(limits=1):
-        if len(times)>=3 and np.any(np.ptp(centered,axis=0)>0):
-            pca=PCA(n_components=2,svd_solver='full');pca.fit(centered[fit_indices]);features=pca.transform(centered)
+        features=pca_coordinates(waveforms,fit_indices)
+        if features is None:
+            features=np.zeros((len(times),2))
+        else:
             sample=features[fit_indices];best_score=-np.inf;best=None
             score_indices=np.sort(rng.choice(len(sample),min(500,len(sample)),replace=False))
             for count in range(2,min(6,len(sample)-1,len(np.unique(sample,axis=0)))+1):
@@ -270,24 +380,26 @@ class SpikeSortStore:
         if row is None:return None
         signature,start,end,fs,selected,parameters,events=row
         if not same_source(signature,source_signature(view,self.flags)) or (start,end)!=(span.start,span.end) or fs!=channel.fs:return None
+        parameters = json.loads(parameters)
         try:
-            with np.load(io.BytesIO(events),allow_pickle=False) as data:
-                times=data['times'];labels=data['labels']
-                if preview is not None:
-                    waveforms=data['waveforms'];features=data['features']
-                    run_indices=data['run_indices'];sample_indices=data['sample_indices']
-        except (zipfile.BadZipFile,EOFError) as error:
+            with np.load(io.BytesIO(events), allow_pickle=False) as data:
+                compact = set(data.files) == COMPACT_EVENT_FIELDS
+                labels = data['labels']
+                if compact or preview is not None:
+                    run_indices = data['run_indices']
+                    sample_indices = data['sample_indices']
+                times = sample_times(run_indices, sample_indices, fs, parameters) if compact else data['times']
+                if preview is not None and not compact:
+                    waveforms, features = data['waveforms'], data['features']
+        except (zipfile.BadZipFile, EOFError, KeyError) as error:
             raise ValueError('Saved spike sorting is corrupt') from error
-        self.validate(times,labels,selected,span)
-        parameters=json.loads(parameters)
+        self.validate(times, labels, selected, span)
         if preview is not None:
-            pieces=list(span_pieces(preview,span))
-            if parameters.get('filtering',False):
-                from scipy.signal import butter, sosfiltfilt
-                sos=butter(3,[300,3000],btype='bandpass',fs=fs,output='sos')
-                minimum=max(1+round(.0005*fs)+round(.001*fs),3*(2*len(sos)+1)+1)
-                pieces=[{**p,'y':sosfiltfilt(sos,np.asarray(p['y'],dtype=np.float64))} for p in pieces if len(p['y'])>=minimum]
-            return SortResult(times,labels,features,waveforms,pieces,fs,selected,parameters,run_indices,sample_indices)
+            pieces = list(sorting_pieces(preview, span, fs, parameters))
+            if compact:
+                waveforms, features = rebuild_sort_preview(pieces, fs, parameters, times, run_indices, sample_indices)
+            return SortResult(times, labels, features, waveforms, pieces, fs, selected, parameters,
+                              run_indices, sample_indices)
         return SavedSort(times,labels,selected,fs,span,parameters)
 
     @staticmethod

@@ -22,8 +22,10 @@ import zipfile
 
 from review_schema import SCHEMA
 
-FORMAT = 'viz-test-good-channels-v4'
-BACKUP_FORMAT = 'viz-test-review-rows-v1'
+FORMAT = 'viz-test-good-channels-v5'
+BACKUP_FORMAT = 'viz-test-review-rows-v2'
+LEGACY_FORMAT = 'viz-test-good-channels-v4'
+LEGACY_BACKUP_FORMAT = 'viz-test-review-rows-v1'
 METADATA = ('library-files.json', 'patient-target-evidence.json')
 MAX_LINE = 64 * 1024 * 1024
 
@@ -195,9 +197,62 @@ def export_annotation_row(table, columns, row):
     return row
 
 
+SORT_ROW = '''SELECT recording_id,channel_key,source_files,source_signature,
+    span_start,span_end,sampling_rate,selected_cluster,parameters,events FROM spike_sorts
+    WHERE recording_id=? AND channel_key=?'''
+
+
+def rekey_saved_features(connection, row, new_signature, new_events):
+    """Keep calculated features tied to the same sort after a storage-only change."""
+    if not table_columns(connection, 'spike_features'):
+        return
+
+    def token(signature, events):
+        digest = hashlib.sha256(json.dumps((signature, *row[4:9]), separators=(',', ':')).encode())
+        digest.update(events)
+        return digest.hexdigest()
+
+    key, channel, _, old_signature = row[:4]
+    before, after = token(old_signature, row[9]), token(new_signature, new_events)
+    if before == after:
+        return
+    for method, results in connection.execute('''SELECT method,results FROM spike_features
+            WHERE recording_id=? AND channel_key=? AND sort_token=?''', (key, channel, before)).fetchall():
+        decoded = json.loads(results)
+        if decoded.get('sort_token') == before:
+            decoded['sort_token'] = after
+            results = json.dumps(decoded)
+        # A previous import can already have cached that same sort under the destination token.
+        connection.execute('''UPDATE OR REPLACE spike_features SET sort_token=?,results=?
+            WHERE recording_id=? AND channel_key=? AND sort_token=? AND method=?''',
+                           (after, results, key, channel, before, method))
+
+
+def compact_snapshot_sorts(connection, progress, cancelled):
+    from recording_spans import RecordingSpan
+    from spike_sorting import compact_sort_events
+
+    if not table_columns(connection, 'spike_sorts'):
+        return
+    keys = connection.execute('SELECT recording_id,channel_key FROM spike_sorts').fetchall()
+    for index, key in enumerate(keys, 1):
+        check(cancelled)
+        if index == 1 or index % 100 == 0 or index == len(keys):
+            progress(f'Packing current spike sort {index} of {len(keys)}…')
+        row = connection.execute(SORT_ROW, key).fetchone()
+        try:
+            compact = compact_sort_events(row[9], row[6], RecordingSpan(*row[4:6]), row[7], json.loads(row[8]))
+        except ValueError as error:
+            raise ValueError(f'Cannot compact the saved sort for {json.loads(row[2])[0]}: {error}') from error
+        if compact != row[9]:
+            rekey_saved_features(connection, row, row[3], compact)
+            connection.execute('UPDATE spike_sorts SET events=? WHERE recording_id=? AND channel_key=?',
+                               (compact, *key))
+
+
 def export_review(target, database, root, catalog, *, version, build, data_dir,
                   range_overrides=(), progress=lambda message: None, cancelled=lambda: False):
-    """Take a consistent snapshot, then stream every saved row into one JSON."""
+    """Export a consistent copy of current sorts and annotations in compact form."""
     from crop_data import CropStore
     from recording_flags import RecordingFlags
     import alpha_reader as reader
@@ -211,10 +266,15 @@ def export_review(target, database, root, catalog, *, version, build, data_dir,
         progress('Taking a copy of all saved markings and sorts…')
         with closing(readonly(database)) as original, closing(sqlite3.connect(snapshot)) as copy:
             original.backup(copy, pages=2048, progress=lambda *args: check(cancelled))
-        with closing(readonly(snapshot)) as connection:
+        with closing(sqlite3.connect(snapshot)) as connection, connection:
             if connection.execute('PRAGMA integrity_check').fetchone() != ('ok',):
                 raise ValueError('The saved annotation database did not pass its integrity check.')
             layout = database_layout(connection)
+            if layout.pop('spike_sort_history', None) is not None and 'sqlite_sequence' in layout:
+                cursor = connection.execute("DELETE FROM sqlite_sequence WHERE name='spike_sort_history'")
+                layout['sqlite_sequence']['count'] -= cursor.rowcount
+            compact_snapshot_sorts(connection, progress, cancelled)
+        with closing(readonly(snapshot)) as connection:
             recordings = raw_manifest(root, catalog, connection, layout, progress, cancelled)
             code = source_archive()
             code_sha = hashlib.sha256(code).hexdigest()
@@ -330,16 +390,9 @@ def rebase_sorts(connection, original_files, local_files):
     from spike_sorting import same_source
 
     report = []
-    def token(row, signature):
-        # Matches FeatureStore.token exactly, including its ensure_ascii default.
-        digest = hashlib.sha256(json.dumps((signature, *row[4:9]), separators=(',', ':')).encode())
-        digest.update(row[9])
-        return digest.hexdigest()
     keys = connection.execute('SELECT recording_id,channel_key FROM spike_sorts').fetchall()
     for sort_key in keys:
-        row = connection.execute('''SELECT recording_id,channel_key,source_files,source_signature,
-            span_start,span_end,sampling_rate,selected_cluster,parameters,events FROM spike_sorts
-            WHERE recording_id=? AND channel_key=?''', sort_key).fetchone()
+        row = connection.execute(SORT_ROW, sort_key).fetchone()
         key, channel, sources, old = row[:4]
         sources = json.loads(sources)
         if not sources or any(path not in original_files for path in sources):
@@ -352,16 +405,7 @@ def rebase_sorts(connection, original_files, local_files):
         if new == old:
             continue
         if compatible:
-            before, after = token(row, old), token(row, new)
-            for method, results in connection.execute('''SELECT method,results FROM spike_features
-                    WHERE recording_id=? AND channel_key=? AND sort_token=?''', (key, channel, before)).fetchall():
-                decoded = json.loads(results)
-                if decoded.get('sort_token') == before:
-                    decoded['sort_token'] = after
-                    results = json.dumps(decoded)
-                connection.execute('''UPDATE spike_features SET sort_token=?,results=?
-                    WHERE recording_id=? AND channel_key=? AND sort_token=? AND method=?''',
-                                   (after, results, key, channel, before, method))
+            rekey_saved_features(connection, row, new, row[9])
         connection.execute('UPDATE spike_sorts SET source_signature=? WHERE recording_id=? AND channel_key=?',
                            (new, key, channel))
         report.append({'recording_id': key, 'channel_key': channel, 'original_signature': old,
@@ -397,15 +441,22 @@ def import_review(source, root, support, *, progress=lambda message: None, cance
         connection = trusted_database(database)
         try:
             with source.open('r', encoding='utf-8') as file:
-                if read_line(file) != '{' or read_field(file, 'format') != FORMAT:
-                    raise ValueError('This file is not a complete Viz Test 3.6 review export. Export it again with the new app.')
+                if read_line(file) != '{':
+                    raise ValueError('Choose an original portable Viz markings export.')
+                file_format = read_field(file, 'format')
+                formats = {FORMAT: BACKUP_FORMAT, LEGACY_FORMAT: LEGACY_BACKUP_FORMAT}
+                if file_format not in formats:
+                    raise ValueError('Choose a Viz portable markings export (v4 or v5). Summary-only JSON cannot restore markings.')
                 manifest = read_field(file, 'manifest')
-                if manifest['backup_format'] != BACKUP_FORMAT:
+                if manifest['backup_format'] != formats[file_format]:
                     raise ValueError('Unsupported review backup version.')
+                compact = file_format == FORMAT
                 layout = manifest['tables']
                 allowed = {name: table_columns(connection, name) for name in (*SCHEMA, 'sqlite_sequence')}
                 if not isinstance(layout, dict) or not layout:
                     raise ValueError('The review contains no annotation tables.')
+                if compact and 'spike_sort_history' in layout:
+                    raise ValueError('A compact review must not contain previous spike sorts.')
                 for name, spec in layout.items():
                     if name not in allowed or set(spec['columns']) != set(allowed[name]) or len(spec['columns']) != len(allowed[name]):
                         raise ValueError('Unsupported annotation table or columns.')
@@ -436,8 +487,18 @@ def import_review(source, root, support, *, progress=lambda message: None, cance
                     columns = ','.join(f'"{column}"' for column in spec['columns'])
                     if name == 'sqlite_sequence' and counts[name] == 0:
                         connection.execute('DELETE FROM sqlite_sequence')
+                    restored_row = decode_row(values)
+                    if compact and name == 'spike_sorts':
+                        from recording_spans import RecordingSpan
+                        from spike_sorting import compact_sort_events
+
+                        sort = dict(zip(spec['columns'], restored_row))
+                        compact_sort_events(sort['events'], sort['sampling_rate'],
+                                            RecordingSpan(sort['span_start'], sort['span_end']),
+                                            sort['selected_cluster'], json.loads(sort['parameters']),
+                                            require_compact=True)
                     connection.execute(f'INSERT INTO "{name}" ({columns}) VALUES ({",".join("?" for _ in values)})',
-                                       decode_row(values))
+                                       restored_row)
                     counts[name] += 1
                     if counts[name] > spec['count']:
                         raise ValueError('Too many saved annotation rows.')

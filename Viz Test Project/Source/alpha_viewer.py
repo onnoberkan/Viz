@@ -7,8 +7,8 @@ import sqlite3
 import sys
 import time
 APP_STARTED = time.perf_counter()
-VERSION = '3.7.16'
-BUILD = '101'
+VERSION = '3.7.17'
+BUILD = '102'
 import numpy as np
 from PySide6.QtCore import Qt, QObject, Signal, QRunnable, QThreadPool, QTimer, QEvent
 from PySide6.QtGui import QColor, QBrush, QIcon, QPixmap, QPainter
@@ -1055,7 +1055,7 @@ class Viewer(QMainWindow):
         try:
             token=store.token(view,channel,span)
             cached=store.load(view,channel,span,token)
-            saved=SpikeSortStore(self.flags).load(view,channel,span,preview=[])
+            saved=SpikeSortStore(self.flags).load(view,channel,span,preview=pieces)
             if saved is None:raise ValueError('Apply spike sorting before calculating features.')
         except (OSError,sqlite3.Error,ValueError,TypeError,KeyError) as error:
             QMessageBox.warning(self,'Cannot calculate features',str(error));return

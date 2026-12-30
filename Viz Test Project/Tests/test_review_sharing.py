@@ -60,7 +60,7 @@ class ReviewSharingTests(unittest.TestCase):
                             waveforms=np.zeros((3, 3)), features=np.zeros((3, 2)),
                             run_indices=np.zeros(3, dtype='int32'), sample_indices=np.array([40000, 60000, 80000]))
         self.events = payload.getvalue()
-        self.parameters = packed({'filtering': False})
+        self.parameters = packed({'filtering': False,'runs':[{'start_seconds':0.,'sample_count':240000}]})
         connection = trusted_database(self.database)
         with connection:
             connection.execute('INSERT INTO recording_flags VALUES (?,?,?,?,?,?)',
@@ -137,12 +137,18 @@ class ReviewSharingTests(unittest.TestCase):
         restored = import_review(result['path'], self.other, self.support)
         database = Path(restored['workspace']) / 'Data/recording_flags.db'
         with sqlite3.connect(self.database) as before, sqlite3.connect(database) as after:
-            for table, spec in database_layout(before).items():
-                old = before.execute(f'SELECT * FROM {table} ORDER BY rowid').fetchall()
-                new = after.execute(f'SELECT * FROM {table} ORDER BY rowid').fetchall()
-                if table not in ('spike_sorts', 'spike_features'):
+            self.assertEqual(document['format'], 'viz-test-good-channels-v5')
+            self.assertNotIn('spike_sort_history', document['manifest']['tables'])
+            self.assertEqual(after.execute('SELECT count(*) FROM spike_sort_history').fetchone()[0], 0)
+            for table in database_layout(before):
+                if table not in ('spike_sorts', 'spike_features', 'spike_sort_history', 'sqlite_sequence'):
+                    old = before.execute(f'SELECT * FROM {table} ORDER BY rowid').fetchall()
+                    new = after.execute(f'SELECT * FROM {table} ORDER BY rowid').fetchall()
                     self.assertEqual(old, new, table)
-            self.assertEqual(after.execute('SELECT events FROM spike_sorts').fetchone()[0], self.events)
+            import numpy as np
+            with np.load(io.BytesIO(after.execute('SELECT events FROM spike_sorts').fetchone()[0])) as events:
+                self.assertEqual(set(events.files), {'labels','run_indices','sample_indices'})
+                np.testing.assert_array_equal(events['sample_indices'], [40000,60000,80000])
             self.assertEqual(after.execute('SELECT tremors FROM crop_reviews').fetchone()[0], self.tremors)
             self.assertEqual(after.execute('SELECT good FROM recording_flags').fetchone()[0], 0)
             self.assertEqual(after.execute('SELECT decision,notes FROM unit_acceptance').fetchone(),
@@ -154,6 +160,14 @@ class ReviewSharingTests(unittest.TestCase):
         try:
             saved = SpikeSortStore(flags).load(view, channel, SpanStore(flags).load(view))
             self.assertEqual(saved.spike_times.tolist(), [2., 3., 4.])
+            samples = np.arange(240000)
+            voltages = np.sin(samples / 20)
+            pieces = [{'x': samples / channel.fs, 'y': voltages}]
+            preview = SpikeSortStore(flags).load(view, channel, SpanStore(flags).load(view), preview=pieces)
+            np.testing.assert_array_equal(preview.labels, saved.labels)
+            np.testing.assert_array_equal(preview.waveforms[0], voltages[39990:40021])
+            self.assertEqual(preview.features.shape, (3, 2))
+            self.assertTrue(np.isfinite(preview.features).all())
             self.assertEqual(NeuronNotes(flags).load(view), self.comment)
             new_token = FeatureStore(flags).token(view, channel, SpanStore(flags).load(view))
             self.assertNotEqual(new_token, self.token)
@@ -287,13 +301,35 @@ class ReviewSharingTests(unittest.TestCase):
         self.set_legacy_movements()
         self.summary['recordings'][0]['emg_spans']=[{'channel':'EMG','channel_key':json.loads(self.emg_key),
             'spans':[{'start':a,'end':b,'type':kind} for a,b,kind in self.legacy_intervals]}]
-        # Generate a valid old-format share using its original labels/checksums.
-        with patch('review_sharing.export_annotation_row',side_effect=lambda table,columns,row:row):
-            old=self.export(version='3.7.8',build='93')
-        old_path=Path(old['path']);old_hash=file_hash(old_path)
+        # Write a v4 fixture with the prior full event arrays, history, and EMG labels.
+        share = json.loads(Path(self.export()['path']).read_text())
+        share['format'] = 'viz-test-good-channels-v4'
+        manifest = share['manifest']
+        manifest['backup_format'] = 'viz-test-review-rows-v1'
+        with sqlite3.connect(self.database) as db:
+            layout = database_layout(db)
+            manifest['tables'] = layout
+            from review_sharing import encode_row
+            rows = []
+            for table in layout:
+                rows.extend({'table':table,'values':encode_row(row)}
+                            for row in db.execute(f'SELECT * FROM {table} ORDER BY rowid'))
+        share['review_checksums']['manifest'] = hashlib.sha256(packed(manifest).encode()).hexdigest()
+        share['review_checksums']['tables'] = {
+            table:hashlib.sha256(''.join(packed(row)+'\n' for row in rows if row['table']==table).encode()).hexdigest()
+            for table in layout}
+        old_path = self.directory / 'legacy-v4.json'
+        old_path.write_text('{\n"format":'+packed(share['format'])+',\n"manifest":'+packed(manifest)
+                            +',\n"review_rows":[\n'+'\n,'.join(map(packed,rows))+'\n],\n"review_checksums":'
+                            +packed(share['review_checksums'])+',\n"recordings":'+packed(share['recordings'])+'\n}\n')
+        old_hash=file_hash(old_path)
         restored=import_review(old_path,self.other,self.support)
         flags=RecordingFlags(self.other);flags.path=Path(restored['workspace'])/'Data/recording_flags.db'
         try:
+            db = flags.connect()
+            self.assertEqual(db.execute('SELECT events FROM spike_sorts').fetchone()[0], self.events)
+            self.assertEqual(db.execute('SELECT id FROM spike_sort_history').fetchone()[0], 7)
+            self.assertEqual(db.execute("SELECT seq FROM sqlite_sequence WHERE name='spike_sort_history'").fetchone()[0], 100)
             review=CropStore(flags).load(self.view(self.other))
             self.assertEqual([row[2] for row in review.tremors[self.emg_key]],['rest','voluntary','voluntary','voluntary'])
             self.assertEqual([row[:2] for row in review.tremors[self.emg_key]],[[0,1],[1,2],[2,4],[8,12]])
