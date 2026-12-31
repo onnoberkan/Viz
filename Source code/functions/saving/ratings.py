@@ -1,0 +1,230 @@
+from functools import lru_cache
+import hashlib
+import json
+import math
+from pathlib import Path
+import sqlite3
+
+from functions.recordings import library_paths
+
+
+@lru_cache(maxsize=8192)
+def identify(root, paths):
+    paths = sorted({str(Path(p).resolve().relative_to(root)) for p in paths})
+    sources = json.dumps(paths, ensure_ascii=False, separators=(',', ':'))
+    return hashlib.sha256(sources.encode('utf-8')).hexdigest(), sources
+
+
+def is_movement(span):
+    return (isinstance(span, list) and len(span) in (2, 3) and span[2:] != ['rest']
+            and all(type(value) in (int, float) and math.isfinite(value) for value in span[:2]) and span[0] < span[1])
+
+
+class RecordingFlags:
+    def __init__(self, root):
+        root = Path(root).resolve()
+        if root.is_file():
+            root = root.parent
+        self.root = library_paths.library_root(root)
+        self.path = library_paths.database_path(self.root)
+        self.connection = None
+
+    def identity(self, view):
+        return self.paths_identity(s.path for s in view.sources)
+
+    def paths_identity(self, paths):
+        return identify(self.root, tuple(paths))
+
+    def exists(self):
+        return self.connection is not None or self.path.exists()
+
+    def connect(self):
+        if self.connection is None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            connection = sqlite3.connect(self.path, timeout=1)
+            try:
+                connection.execute('''CREATE TABLE IF NOT EXISTS recording_flags (
+                    recording_id TEXT PRIMARY KEY,
+                    patient TEXT NOT NULL,
+                    recording TEXT NOT NULL,
+                    source_files TEXT NOT NULL,
+                    good INTEGER NOT NULL CHECK (good IN (0, 1)),
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )''')
+                connection.execute('''CREATE TABLE IF NOT EXISTS patient_channels (
+                    patient_key TEXT PRIMARY KEY,
+                    channel_selectors TEXT NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )''')
+                connection.execute('''CREATE TABLE IF NOT EXISTS patient_channel_modes (
+                    patient_key TEXT PRIMARY KEY,
+                    automatic INTEGER NOT NULL CHECK (automatic IN (0, 1))
+                )''')
+                connection.execute('''CREATE TABLE IF NOT EXISTS recording_flag_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    recording_id TEXT NOT NULL,
+                    patient TEXT NOT NULL,
+                    recording TEXT NOT NULL,
+                    old_good INTEGER,
+                    new_good INTEGER NOT NULL CHECK (new_good IN (0, 1)),
+                    changed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now')),
+                    origin TEXT NOT NULL DEFAULT 'app'
+                )''')
+                self.backfill_rejected_flags(connection)
+                connection.commit()
+            except sqlite3.Error:
+                connection.close()
+                raise
+            self.connection = connection
+        return self.connection
+
+    @staticmethod
+    def backfill_rejected_flags(connection):
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        connection.execute('''CREATE TABLE IF NOT EXISTS recording_flag_migrations (
+            name TEXT PRIMARY KEY,applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+        marker = 'rejected_units_not_good_v1'
+        if connection.execute('SELECT 1 FROM recording_flag_migrations WHERE name=?', (marker,)).fetchone():
+            return
+        if not {'unit_acceptance', 'spike_sorts'} <= tables:
+            connection.execute('INSERT INTO recording_flag_migrations (name) VALUES (?)', (marker,))
+            return
+        rejected = '''SELECT u.recording_id FROM unit_acceptance u JOIN spike_sorts s
+            ON s.recording_id=u.recording_id AND s.channel_key=u.channel_key
+            AND s.updated_at=u.sort_updated_at AND s.selected_cluster=u.selected_cluster
+            WHERE u.decision='rejected' '''
+        with connection:
+            connection.execute('''INSERT INTO recording_flag_history
+                (recording_id,patient,recording,old_good,new_good,origin)
+                SELECT recording_id,patient,recording,good,0,'rejected_review_backfill'
+                FROM recording_flags WHERE good=1 AND recording_id IN (''' + rejected + ')')
+            connection.execute('''UPDATE recording_flags SET good=0,updated_at=CURRENT_TIMESTAMP
+                WHERE good=1 AND recording_id IN (''' + rejected + ')')
+            connection.execute('INSERT INTO recording_flag_migrations (name) VALUES (?)', (marker,))
+
+    def is_good(self, view):
+        if not self.exists():
+            return False
+        key, _ = self.identity(view)
+        row = self.connect().execute('SELECT good FROM recording_flags WHERE recording_id=?', (key,)).fetchone()
+        return bool(row[0]) if row else False
+
+    def good_recordings(self):
+        if not self.exists():
+            return {}
+        return {key: frozenset(json.loads(sources)) for key, sources in
+                self.connect().execute('SELECT recording_id, source_files FROM recording_flags WHERE good=1')}
+
+    def movement_recordings(self):
+        if not self.exists():
+            return {}
+        connection = self.connect()
+        if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='crop_reviews'").fetchone():
+            return {}
+        recordings = {}
+        for key, sources, tremors in connection.execute('SELECT recording_id,source_files,tremors FROM crop_reviews'):
+            channels = json.loads(tremors)
+            if not isinstance(channels, dict):
+                raise ValueError('Saved tremor markings must be grouped by channel.')
+            if any(is_movement(span) for spans in channels.values() if isinstance(spans, list) for span in spans):
+                recordings[key] = frozenset(json.loads(sources))
+        return recordings
+
+    def set_good(self, view, patient, good):
+        key, sources = self.identity(view)
+        connection = self.connect()
+        with connection:
+            previous = connection.execute('SELECT good FROM recording_flags WHERE recording_id=?', (key,)).fetchone()
+            connection.execute('''INSERT INTO recording_flags (recording_id, patient, recording, source_files, good)
+                VALUES (?, ?, ?, ?, ?) ON CONFLICT(recording_id) DO UPDATE SET
+                patient=excluded.patient, recording=excluded.recording, source_files=excluded.source_files,
+                good=excluded.good, updated_at=CURRENT_TIMESTAMP''',
+                (key, patient or '', view.label, sources, int(good)))
+            if previous is None or previous[0] != int(good):
+                connection.execute('''INSERT INTO recording_flag_history
+                    (recording_id,patient,recording,old_good,new_good) VALUES (?,?,?,?,?)''',
+                    (key, patient or '', view.label, previous[0] if previous else None, int(good)))
+
+    @staticmethod
+    def channel_selector(key):
+        name = ' '.join(key[0].split()).casefold()
+        return ('name', name) if any(c.isalpha() for c in name) else ('id', key[1])
+
+    @staticmethod
+    def patient_scope(source_files):
+        scopes = set()
+        for relative in source_files:
+            parts = library_paths.patient_parts(Path(relative).parts)
+            scopes.add(str(Path(*parts)) if parts else '.')
+        if len(scopes) != 1:
+            raise ValueError('Channel preferences must belong to one patient')
+        return scopes.pop()
+
+    def channel_patient(self, view):
+        _, sources = self.identity(view)
+        return self.patient_scope(json.loads(sources))
+
+    def patient_visible_channels(self, view):
+        if not self.exists():
+            return None
+        row = self.connect().execute('SELECT channel_selectors FROM patient_channels WHERE patient_key=?',
+                                     (self.channel_patient(view),)).fetchone()
+        if row is None:
+            return None
+        selectors = json.loads(row[0])
+        if not isinstance(selectors, list) or any(not isinstance(s, list) or len(s) != 2 or s[0] not in ('name', 'id')
+                                                  for s in selectors):
+            raise ValueError('Invalid saved patient channel selection')
+        return {tuple(s) for s in selectors}
+
+    def set_patient_visible_channels(self, view, selectors):
+        patient = self.channel_patient(view)
+        value = json.dumps(sorted(set(selectors)), ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+        with self.connect() as connection:
+            connection.execute('''INSERT INTO patient_channels (patient_key,channel_selectors) VALUES (?,?)
+                ON CONFLICT(patient_key) DO UPDATE SET channel_selectors=excluded.channel_selectors,
+                updated_at=strftime('%Y-%m-%d %H:%M:%f','now')''', (patient, value))
+            connection.execute('INSERT OR REPLACE INTO patient_channel_modes VALUES (?,0)', (patient,))
+
+    def automatic_channels(self, view):
+        if not self.exists():
+            return True
+        row = self.connect().execute('SELECT automatic FROM patient_channel_modes WHERE patient_key=?',
+                                     (self.channel_patient(view),)).fetchone()
+        return bool(row[0]) if row is not None else True
+
+    def close(self):
+        if self.connection is not None:
+            self.connection.close()
+            self.connection = None
+
+
+class NeuronNotes:
+    def __init__(self, flags):
+        self.flags = flags
+
+    def load(self, view):
+        if not self.flags.exists():
+            return ''
+        connection = self.flags.connect()
+        if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='neuron_notes'").fetchone():
+            return ''
+        row = connection.execute('SELECT note FROM neuron_notes WHERE recording_id=?',
+                                 (self.flags.identity(view)[0],)).fetchone()
+        return row[0] if row else ''
+
+    def save(self, view, note):
+        if not isinstance(note, str):
+            raise TypeError('Neuron note must be text')
+        key, sources = self.flags.identity(view)
+        with self.flags.connect() as connection:
+            connection.execute('''CREATE TABLE IF NOT EXISTS neuron_notes (
+                recording_id TEXT PRIMARY KEY,
+                source_files TEXT NOT NULL,
+                note TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )''')
+            connection.execute('''INSERT INTO neuron_notes (recording_id,source_files,note)
+                VALUES (?,?,?) ON CONFLICT(recording_id) DO UPDATE SET
+                source_files=excluded.source_files, note=excluded.note, updated_at=CURRENT_TIMESTAMP''',
+                (key, sources, note))
